@@ -33,4 +33,10 @@ assert.throws(()=>compile({...project,reviewed_order:false},sources,hash));asser
 const annotated=sources.map((s,i)=>({...s,bytes:new TextEncoder().encode('; CNC_BATCH_V1: '+JSON.stringify({schema:1,id:'fixture',document:'Part',setup:'Side A',count:2,stage:i+1})+'\n; CNC_FUSION_OPERATION_V1: {"name":"cut"}\n'+new TextDecoder().decode(s.bytes))}));
 const annotatedProject={...project,stages:annotated.map(s=>({path:s.path,sha256:hash(s.bytes)}))};
 const annotatedOut=compile(annotatedProject,annotated,hash);assert.equal(annotatedOut.moves,out.moves);assert.equal(annotatedOut.pauses,out.pauses);assert.equal((new TextDecoder().decode(annotatedOut.bytes).match(/^M220 S100$/gm)||[]).length,1);const reversed=[...annotated].reverse();assert.throws(()=>compile({...annotatedProject,stages:reversed.map(s=>({path:s.path,sha256:hash(s.bytes)}))},reversed,hash),/Fusion batch/);
-console.log('PASS rollup: source order, checksums, pauses, one optimizer header/completion, rejection of stale/unreviewed sources');
+const rpmText=new TextDecoder().decode(source(6)).replace('; Tool 6: cutter','; Tool 6: cutter; router 16000 RPM\n; Tool 6: cutter; router 32081.6263240356 RPM\n; Tool 6: cutter; router 16000 RPM');
+const rpmSource={path:'rpm.gcode',bytes:new TextEncoder().encode(rpmText)},rpmProject={...project,stages:[{path:rpmSource.path,sha256:hash(rpmSource.bytes)}]};
+const rpmOut=compile(rpmProject,[rpmSource],hash);assert.equal(rpmOut.stage_count,1);assert.equal(rpmOut.sources[0].tool,'6: cutter');
+const conflictingText=rpmText.replace('; Tool 6: cutter; router 32081.6263240356 RPM','; Tool 6: ball; router 32081.6263240356 RPM');
+const conflicting={path:'conflicting.gcode',bytes:new TextEncoder().encode(conflictingText)},conflictingProject={...project,stages:[{path:conflicting.path,sha256:hash(conflicting.bytes)}]};
+assert.throws(()=>compile(conflictingProject,[conflicting],hash),/exactly one tool/);
+console.log('PASS rollup: source order, checksums, pauses, RPM-change tool identity, one optimizer header/completion, rejection of stale/unreviewed sources');

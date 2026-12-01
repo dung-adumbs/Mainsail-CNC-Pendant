@@ -84,8 +84,8 @@ Follow [Full-system setup](PREFLIGHT-SETUP.md) carefully. In summary:
 
 1. Copy `moonraker/cnc_gcode_scan.py`, `cnc_travel_optimize.py` and `cnc_preflight.py` into `~/moonraker/moonraker/components/`. Add `cnc_health.py` only if its optional monitor will be reviewed and enabled.
 2. Add a reviewed `[cnc_preflight]` section to `moonraker.conf`, initially leaving optional health disabled.
-3. Copy `moonraker/cnc_preflight_guard.cfg` into the Klipper configuration and include it once.
-4. Merge—not blindly replace—the required reference behavior from `examples/lowrider-v4/cnc-macros.cfg` and `job-speed-policy.cfg`.
+3. Copy `examples/lowrider-v4/cnc_preflight_guard.cfg` into the Klipper configuration and include it once.
+4. Merge—not blindly replace—the required reference behavior from `examples/lowrider-v4/cnc_macros.cfg` and `cnc_job_speed_policy.cfg`.
 5. Review the actual loaded macro chain, then generate that machine's own hash profile with `tools/review_macro_profile.py`. A generated hash is change detection, not a safety review.
 6. Only while idle, restart the affected services. Expect homing and work references to be lost.
 7. Query `/machine/cnc_preflight/status`, then test with a tiny known millimeter file and the router/spindle off.

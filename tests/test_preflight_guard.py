@@ -1,7 +1,7 @@
 import configparser,copy,unittest
 from pathlib import Path
 import jinja2
-c=configparser.RawConfigParser();c.read(Path(__file__).resolve().parents[1]/'moonraker/cnc_preflight_guard.cfg')
+c=configparser.RawConfigParser();c.read(Path(__file__).resolve().parents[1]/'examples'/'lowrider-v4'/'cnc_preflight_guard.cfg')
 env=jinja2.Environment(block_start_string='{%',block_end_string='%}',variable_start_string='{',variable_end_string='}')
 template=env.from_string(c.get('gcode_macro _CNC_PREFLIGHT_REQUIRE','gcode'))
 def fail(message):raise ValueError(message)

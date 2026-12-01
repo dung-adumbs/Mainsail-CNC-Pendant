@@ -17,3 +17,7 @@ android/local-signing/
 *.keystore
 *.jks
 *.apk.idsig
+*.bundle
+*.tgz
+*.tar.gz
+.test-deps/

@@ -16,7 +16,7 @@ cache_path: ~/printer_data/cnc_preflight
 profile_path: ~/printer_data/config/cnc_preflight_profile.json
 ```
 
-Copy `moonraker/cnc_preflight_guard.cfg` to Klipper configuration and include it once. Deliberately merge the reference `examples/lowrider-v4/cnc-macros.cfg` and `job-speed-policy.cfg`: pause captures offsets, machine XY and file position; paused XY zeroing is rejected; ZERO_Z invalidates approval; ordered Resume and file start consume approval. `_CLIENT_VARIABLE.user_resume_macro` must select CNC_RESUME_ORDERED. The reference depends on Mainsail pause helpers. Review every rename_existing chain.
+Copy `examples/lowrider-v4/cnc_preflight_guard.cfg` to Klipper configuration and include it once. Deliberately merge the reference `examples/lowrider-v4/cnc_macros.cfg` and `cnc_job_speed_policy.cfg`: pause captures offsets, machine XY and file position; paused XY zeroing is rejected; ZERO_Z invalidates approval; ordered Resume and file start consume approval. `_CLIENT_VARIABLE.user_resume_macro` must select CNC_RESUME_ORDERED. The reference depends on Mainsail pause helpers. Review every rename_existing chain.
 
 The guard also affects standard-dashboard Start/Resume, requiring pendant verification. Changed macro bodies invalidate the review profile.
 

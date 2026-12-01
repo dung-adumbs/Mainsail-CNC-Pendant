@@ -4,9 +4,24 @@
 
 ### Your phone becomes your CNC pendant.
 
-**Early developer preview · LowRider V4 reference implementation · Klipper + Moonraker**
+**LowRider V4 reference implementation · Klipper + Moonraker · consolidated 1 December 2026**
 
 A dedicated CNC control page alongside the standard Mainsail dashboard. Set up with a compact jog cross; switch automatically to a job-running screen; return to guarded jogging when paused. Use a PC, Android browser, or the separate Android app.
+
+## Current reference release
+
+The reference LowRider now uses one Pi-side spindle authority for GPIO18
+hardware PWM, AM32 telemetry, closed-loop shaft RPM, spindle and chip-load
+overrides, telemetry logging, and guarded Pause Spindle / Resume behavior.
+Fusion posts shaft-RPM commands and explicit cutting/clearance classifications;
+Klipper keeps cutting-feed scaling independent from the rapid override. Resume
+must restore and verify spindle RPM before recovery motion is submitted.
+
+The exact installed source is represented by this consolidation branch. Start
+with the [consolidated reference record](docs/status/CONSOLIDATED-REFERENCE-2026-12-01.md) and
+the dry-run deployment script in `deploy/`. Historical standalone PWM and
+telemetry components are intentionally excluded; `moonraker/cnc_spindle.py` is
+the only supported spindle controller.
 
 > **Early days, built through brainstorming and hands-on testing.** Most implementation and documentation were created with **ChatGPT / OpenAI Codex**, guided by the owner's ideas and LowRider testing. Every machine needs individual review and testing. This is not a certified safety system or a universal drop-in CNC conversion.
 
@@ -69,10 +84,10 @@ Toolpath visualization and software guards do not certify fixture or cutter clea
 - XY jog cross, three-row Z controls and a distinct Coarse/Fine toggle.
 - Shared **mm / cm / inch** units; double-tap to switch. Inch jogging uses useful 0.001 / 0.01 / 0.1-inch fine steps, rather than awkward conversions of metric increments.
 - Machine limits / editable machine position / axis / editable work position / work limits. **Enter commits; leaving cancels.** Machine-coordinate entries are converted through the current work offset before travel and clearance checks.
-- Independent compact **Run speed** and **Jog speed** controls. Run preset shows 50% at current speeds up to 60%, and 100% at 61% or above. 300% Max requires confirmation.
+- Independent **Rapid %** and **Jog speed** controls. Cutting feed is derived separately from requested chip load and measured spindle RPM.
 - **Motion · Live / Requested** shows Klipper's planned live tool velocity and last parsed feed including Run speed override, in mm/s. Live is not encoder feedback; Requested may be ahead of motion because of buffering and remains set while idle.
-- Requested RPM changes produce prominent manual-router confirmation prompts. Tool-change pauses retain the requested tool, operation and RPM context when Fusion metadata is present.
-- Current chip load is calculated from programmed feed, requested RPM and flute count. It is an estimate from CAM metadata—not measured cutting force or physical spindle speed.
+- Requested RPM changes use the Pi closed-loop spindle controller. Tool-change pauses retain the requested tool, operation and RPM context when Fusion metadata is present.
+- Chip-load control combines the operator request with measured shaft RPM and Fusion programmed RPM to derive cutting feed. It remains a machining model, not measured cutting force.
 - Optional battery-router profiles track active runtime, prompt at job start and tool changes, and can request a controlled Pause when a reminder is ignored. They do not measure battery voltage or charge state.
 - Safe work-Z permission alongside one **Z Safety** dialog for height and jog-speed cap, with explicit Save/Cancel. The cap limits the selected jog speed rather than replacing it. Relocks above safe height and on origin changes.
 - Gray unavailable moves, green normal moves, amber downward destinations below safe work height. Forced recovery uses explicit red controls.
@@ -125,7 +140,10 @@ Installer backs up full machine configuration locally, records hashes of every m
 
 I'm a GitHub newcomer. Pull requests, direct feedback, screenshots and reports from other machines are very welcome. Please describe your kinematics, Mainsail/Klipper versions, relevant macros, and what you tested. The goal is a useful, understandable Klipper CNC interface developed openly with users.
 
-Future work includes closed-loop spindle control, probing/tool workflows, more generic machine profiles, and the next file-selection/pause improvements in [the roadmap](docs/ROADMAP.md).
+Future work includes loaded spindle tuning, voltage/current characterization,
+power-supply regeneration protection, probing/tool workflows, more generic
+machine profiles, and the next file-selection improvements in
+[the roadmap](docs/ROADMAP.md).
 
 Independent project; not endorsed by Mainsail, Klipper, Moonraker or V1 Engineering. **GPL-3.0-or-later**; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 

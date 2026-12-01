@@ -9,4 +9,8 @@ assert.equal(groups([b,a]).length,1);assert.equal(groups([b,a])[0].files.length,
 const otherDay={...a,date:'2026-10-24'};assert.equal(groups([a,otherDay]).length,2);
 const unknown=metadata([],{path:'Inbox/unknown.gcode'});assert.equal(groups([a,unknown]).length,2);
 const mixed=metadata([...headers,'Tool 2: Ball; diameter 3.175 mm'],file);assert.equal(mixed.tools.length,2);
-console.log('Passed metadata grouping, unknown isolation, date separation, mixed-tool detection, and SHA-256 against Node crypto.');
+const rpmChanges=metadata(['Tool 6: 3.175 1UC L14; diameter 3.175 mm; router 16000 RPM','Tool 6: 3.175 1UC L14; diameter 3.175 mm; router 32081.6263240356 RPM','Tool 6: 3.175 1UC L14; diameter 3.175 mm; router 16000 RPM'],file);
+assert.deepEqual(rpmChanges.tools,['T6 · 3.175 1UC L14; diameter 3.175 mm']);
+const conflictingGeometry=metadata(['Tool 6: Flat; diameter 3.175 mm; router 16000 RPM','Tool 6: Ball; diameter 3.175 mm; router 16000 RPM'],file);
+assert.equal(conflictingGeometry.tools.length,2);
+console.log('Passed metadata grouping, RPM-change tool identity, unknown isolation, date separation, mixed-tool detection, and SHA-256 against Node crypto.');

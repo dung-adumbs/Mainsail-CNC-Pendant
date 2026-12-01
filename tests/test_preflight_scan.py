@@ -37,6 +37,15 @@ class ScanTests(unittest.TestCase):
  def test_reviewed_runtime_macros_require_profile_coverage(self):
   m=self.scan('G90\nCNC_TEST_PREFLIGHT KIND=CIRCLE\nLED_ON\nSTART_JOB\nG1 X1\nEND_JOB\n');self.assertFalse(m.issues);self.assertEqual(m.runtime_macros,['CNC_TEST_PREFLIGHT','LED_ON','START_JOB','END_JOB'])
   self.assertTrue(self.scan('G90\nLED_ON X1\nG1 X1').issues)
+ def test_reviewed_pen_lift_macros(self):
+  m=self.scan('G90\nPEN_UP\nG4 P8\nG1 X1 F100\nPEN_DOWN\nG4 P8\n')
+  self.assertFalse(m.issues);self.assertEqual(m.runtime_macros,['PEN_UP','PEN_DOWN'])
+  self.assertTrue(self.scan('G90\nPEN_UP ANGLE=10\nG1 X1 F100\n').issues)
+ def test_closed_loop_spindle_commands(self):
+  m=self.scan('G90\nM3 S12000\nG1 X1 F100\nM5\n')
+  self.assertFalse(m.issues)
+  for text in ['M3','M3 S2999','M3 S20701','M3 S12000 P1','M5 S0','M4 S12000']:
+   self.assertTrue(self.scan(text+'\n').issues,text)
  def test_hash_and_sidecar_fingerprint(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)/'f.gcode';body=b'G90\nG1 X1\n';p.write_bytes(body);m=scan_file(p);self.assertEqual(m.sha256,hashlib.sha256(body).hexdigest());p.write_bytes(body+b'; changed\n');self.assertNotEqual(fingerprints(p)[0],m.sha256)

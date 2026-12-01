@@ -23,7 +23,9 @@
     if(index===0)reference[key]=value;else if(reference[key]!==value)throw Error('Stages differ in '+key+'. Review/repost before combining.');
    }
    if(![reference.top,reference.plane,reference.offset,reference.clearance].every(v=>Number.isFinite(Number(v)))||Number(reference.plane)!==Number(reference.clearance)||Math.abs(Number(reference.top)+Number(reference.offset)-Number(reference.plane))>1e-6||Number(reference.offset)<1)throw Error('Invalid stock-relative travel declaration.');
-   const tools=[...new Set([...text.matchAll(/^; Tool (\d+):\s*(.*)$/gm)].map(m=>m[1]+': '+m[2].trim()))];if(tools.length!==1)throw Error('Every source must identify exactly one tool.');
+   // Requested RPM is operation metadata, not part of the physical tool identity.
+   // A single-tool source may legitimately change spindle speed between operations.
+   const tools=[...new Set([...text.matchAll(/^; Tool (\d+):\s*(.*)$/gm)].map(m=>m[1]+': '+m[2].replace(/;\s*router\s+[-+\d.eE]+\s+RPM\s*$/i,'').trim()))];if(tools.length!==1)throw Error('Every source must identify exactly one tool.');
    const ops=[...text.matchAll(/^; CNC_OPERATION:\s*(.*)$/gm)].map(m=>m[1].trim());if(!ops.length)throw Error('Operation metadata is missing.');operations+=ops.length;
    let sourceBounds=0;for(const match of text.matchAll(/^; Operation \d+ bounds mm: X ([-+\d.e]+)\.\.([-+\d.e]+) Y ([-+\d.e]+)\.\.([-+\d.e]+) Z ([-+\d.e]+)\.\.([-+\d.e]+)/gm)){
     const b=match.slice(1).map(Number);if(!b.every(Number.isFinite)||b[0]>b[1]||b[2]>b[3]||b[4]>b[5])throw Error('Invalid declared operation bounds.');bounds.push(b);sourceBounds++;

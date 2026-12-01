@@ -271,7 +271,7 @@
   function refreshRunSpeedPreset(percent){
     const button=document.querySelector('[data-lowrider-run-action="half"]');if(!button)return;
     const target=runSpeedPreset(percent),label=target+'%';if(button.textContent!==label)button.textContent=label;
-    button.setAttribute('aria-label',target+' percent run speed');button.title='Set Run speed to '+target+'%';
+    button.setAttribute('aria-label',target+' percent rapid travel');button.title='Set Rapid travel to '+target+'%';
   }
   function jogBelowSafe(axis,move,status,safe){
     if(!status?.gcode_move||!status?.toolhead)return false;
@@ -556,14 +556,34 @@
     }catch(error){notify(`Command not completed: ${error.message}`);return false;}
     finally{homingPending=false;updateAvailability();}
   }
+  async function waitForHomeCompletion(axes='xyz',timeoutMs=120000){
+    const deadline=Date.now()+timeoutMs;
+    while(true){
+      const state=await freshHomeStatus();
+      if([...axes].every(axis=>state.toolhead?.homed_axes?.includes(axis))&&!motionStillQueued(state))return state;
+      if(Date.now()>=deadline)throw Error('Homing did not report complete before the work-origin timeout. Apply the work origin from Home again after checking the machine.');
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }
+  }
   function homeXYChoice(){
     const mode=window.CncSettings?.get('homeXYMode')||'spoilboard';
     return mode==='machine'?{mode,label:'Machine coordinates',command:'RESET_XY_TO_MACHINE'}:mode==='last'?{mode,label:'Last saved work origin',command:'RESET_XY_TO_LAST'}:{mode:'spoilboard',label:'Spoilboard coordinates',command:'RESET_XY_TO_SPOILBOARD'};
   }
-  async function homeAllWithPolicy(){
-    const choice=homeXYChoice(),homed=await runHomeCommand('HOME_ALL');if(!homed)return;
-    try{await runCncCommand(choice.command,true);homingNotice(`Homing complete. Work XY now uses ${choice.label.toLowerCase()}. Tool Z zero was not changed.`);}
+  function homeXYChoices(){
+    const choices=[
+      {mode:'spoilboard',label:'Spoilboard coordinates',command:'RESET_XY_TO_SPOILBOARD'},
+      {mode:'last',label:'Last saved work origin',command:'RESET_XY_TO_LAST'},
+      {mode:'machine',label:'Machine coordinates',command:'RESET_XY_TO_MACHINE'}
+    ],preferred=homeXYChoice();
+    return [preferred,...choices.filter(choice=>choice.mode!==preferred.mode)];
+  }
+  async function homeAllWithChoice(choice){
+    const homed=await runHomeCommand('HOME_ALL');if(!homed)return;
+    try{homingNotice('Homing motion submitted. Waiting to apply the selected work origin…');await waitForHomeCompletion('xyz');await runCncCommand(choice.command,true);homingNotice(`Homing complete. Work XY now uses ${choice.label.toLowerCase()}. Tool Z zero was not changed.`);}
     catch(error){homingNotice(`Homing completed, but ${choice.label.toLowerCase()} could not be applied: ${error.message}`);}
+  }
+  async function homeAllWithPolicy(){
+    return homeAllWithChoice(homeXYChoice());
   }
   document.addEventListener('click', event => {
     const button = event.target.closest?.('.macrogroup_lowrider-homing_panel button, button[data-lowrider-shake], button[data-lowrider-disable-steppers]');
@@ -740,7 +760,7 @@
     const dialog=document.createElement('dialog');dialog.setAttribute('aria-label',titleText);dialog.style.cssText='position:fixed;inset:0;margin:auto;width:380px;max-width:92vw;max-height:88dvh;overflow-y:auto;box-sizing:border-box;overscroll-behavior:contain;touch-action:pan-y;background:#252525;color:white;border:1px solid #777;border-radius:8px;padding:20px;font-family:Arial,sans-serif';
     const title=document.createElement('h3');title.textContent=titleText;dialog.append(title);
     dialog.addEventListener('close',()=>dialog.remove());
-    if(/^(Work light|Keep-out block|Stepper idle|Run speed|Jog speed)/i.test(titleText))dialog.addEventListener('click',e=>{const b=dialog.getBoundingClientRect();if(e.target===dialog&&(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)&&!dialog.hasAttribute('aria-busy'))dialog.close();});
+    if(/^(Work light|Keep-out block|Stepper idle|Rapid travel|Jog speed)/i.test(titleText))dialog.addEventListener('click',e=>{const b=dialog.getBoundingClientRect();if(e.target===dialog&&(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)&&!dialog.hasAttribute('aria-busy'))dialog.close();});
     const add=(label,fn,color='#202020')=>{const button=document.createElement('button');button.type='button';button.textContent=label;button.style.cssText=`display:block;width:100%;min-height:44px;margin-top:10px;background:${color};color:white;border:1px solid #777;border-radius:4px;font-size:14px`;button.addEventListener('click',fn);dialog.append(button);return button;};
     return {dialog,add,open(){document.body.append(dialog);dialog.showModal();dialog.querySelector('button:last-child')?.focus({preventScroll:true});}};
   }
@@ -770,7 +790,7 @@
       const homeGrid=homingPanel.querySelector('.col.text-center');
       if(homeGrid&&!document.getElementById('lowrider-home-dialog')){
         const launch=document.createElement('button');launch.id='lowrider-home-dialog';launch.type='button';launch.textContent='Home…';launch.style.cssText='grid-column:1/-1;order:0;min-height:36px;border:1px solid #777;border-radius:4px;background:#1976d2;color:white;font-size:13px';homeGrid.prepend(launch);
-        launch.addEventListener('click',async()=>{try{await freshHomeStatus();}catch(error){homingNotice(error.message);return;}const modal=cncDialog('Home axes');const choice=homeXYChoice();const note=document.createElement('p');note.textContent=`Home All will apply ${choice.label.toLowerCase()} to work XY after homing. Change this once in Machine > After Home All. Tool Z zero is preserved.`;modal.dialog.append(note);const homeAll=homingPanel.querySelector('[data-lowrider-home-command="HOME_ALL"]');const preferred=modal.add(`Home All — ${choice.label}`,()=>{modal.dialog.close();homeAllWithPolicy();},'#2e7d32');const preferredReason=homeAll?controlUnavailable(homeAll,controlStatus):'Home All unavailable';preferred.disabled=!!preferredReason;preferred.title=preferredReason;for(const command of ['HOME_X','HOME_Y','HOME_Z']){const original=homingPanel.querySelector(`[data-lowrider-home-command="${command}"]`);if(!original)continue;const b=modal.add(command==='HOME_ALL'?'Home All':command.slice(5),()=>{modal.dialog.close();if(command==='HOME_ALL'||command==='HOME_Z')runHomeCommand(command);else original.click();},command==='HOME_ALL'?'#1976d2':'#202020');const reason=controlUnavailable(original,controlStatus);b.disabled=!!reason;b.title=reason;}const force=modal.add(forcedEnabled()?'Turn off Forced unhomed motion':'Forced unhomed motion',()=>{modal.dialog.close();if(forcedEnabled())setForcedMode(false);else showForcedWarning();},'#b71c1c');force.disabled=!controlStatus?.cnc_force_jog||(!forcedEnabled()&&controlStatus?.toolhead?.homed_axes==='xyz');modal.add('Cancel',()=>modal.dialog.close());modal.open();});
+        launch.addEventListener('click',async()=>{try{await freshHomeStatus();}catch(error){homingNotice(error.message);return;}const modal=cncDialog('Home axes');const note=document.createElement('p');note.textContent='Choose the work XY origin to apply after Home All. The first choice is your Machine preference. Tool Z zero is preserved.';modal.dialog.append(note);const homeAll=homingPanel.querySelector('[data-lowrider-home-command="HOME_ALL"]'),homeReason=homeAll?controlUnavailable(homeAll,controlStatus):'Home All unavailable';for(const [index,choice] of homeXYChoices().entries()){const button=modal.add(`Home All — ${choice.label}`,()=>{modal.dialog.close();homeAllWithChoice(choice);},index===0?'#2e7d32':'#1976d2');button.disabled=!!homeReason;button.title=homeReason;}for(const command of ['HOME_X','HOME_Y','HOME_Z']){const original=homingPanel.querySelector(`[data-lowrider-home-command="${command}"]`);if(!original)continue;const b=modal.add(command==='HOME_ALL'?'Home All':command.slice(5),()=>{modal.dialog.close();if(command==='HOME_ALL'||command==='HOME_Z')runHomeCommand(command);else original.click();},command==='HOME_ALL'?'#1976d2':'#202020');const reason=controlUnavailable(original,controlStatus);b.disabled=!!reason;b.title=reason;}const force=modal.add(forcedEnabled()?'Turn off Forced unhomed motion':'Forced unhomed motion',()=>{modal.dialog.close();if(forcedEnabled())setForcedMode(false);else showForcedWarning();},'#b71c1c');force.disabled=!controlStatus?.cnc_force_jog||(!forcedEnabled()&&controlStatus?.toolhead?.homed_axes==='xyz');modal.add('Cancel',()=>modal.dialog.close());modal.open();});
       }
       const launch=document.getElementById('lowrider-home-dialog');
       if(launch&&!document.getElementById('lowrider-quick-homes')){
@@ -1168,28 +1188,28 @@
       if(pad&&!document.getElementById('lowrider-feed-factor')){
         const bar=document.createElement('div');bar.id='lowrider-feed-factor';
         bar.style.cssText='display:flex;align-items:center;justify-content:center;width:max-content;max-width:100%;gap:8px;padding:8px 0;margin:4px auto';
-        const caption=document.createElement('span');caption.textContent='Run speed %';bar.append(caption);
-        const value=document.createElement('input');value.id='lowrider-feed-value';value.type='number';value.min='1';value.step='1';value.inputMode='decimal';value.setAttribute('aria-label','Run speed percent');
+        const caption=document.createElement('span');caption.textContent='Rapid %';bar.append(caption);
+        const value=document.createElement('input');value.id='lowrider-feed-value';value.type='number';value.min='1';value.step='1';value.inputMode='decimal';value.setAttribute('aria-label','Rapid travel percent');
         value.style.cssText='width:65px;min-width:0;text-align:center;border:1px solid #777;border-radius:4px;color:inherit;background:#202020;padding:6px;font:inherit';
         value.max='300';
         async function applyRunSpeed(percent){
           const response=await fetch('/printer/objects/query?webhooks',{cache:'no-store'});const state=(await response.json()).result?.status;
           if(!response.ok||state?.webhooks?.state!=='ready')throw Error('Klipper is not ready');
           value.dataset.saving='true';
-          try{const sent=await fetch('/printer/gcode/script',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({script:`M220 S${percent}`})});const result=await sent.json();if(!sent.ok||result.error)throw Error(result.error?.message||'Run speed failed');value.value=String(percent);refreshRunSpeedPreset(percent);}
+          try{const sent=await fetch('/printer/gcode/script',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({script:`M220 S${percent}`})});const result=await sent.json();if(!sent.ok||result.error)throw Error(result.error?.message||'Rapid override failed');value.value=String(percent);refreshRunSpeedPreset(percent);}
           finally{value.dataset.saving='false';}
         }
         function requestRunSpeed(percent){
-          if(!Number.isFinite(percent)||percent<1||percent>300){homingNotice('Enter a run speed from 1% to 300%.');value.value=String(Math.round((controlStatus?.gcode_move?.speed_factor||1)*100));return;}
+          if(!Number.isFinite(percent)||percent<1||percent>300){homingNotice('Enter a rapid override from 1% to 300%.');value.value=String(Math.round((controlStatus?.gcode_move?.speed_factor||1)*100));return;}
           if(percent===300){
             value.value=String(Math.round((controlStatus?.gcode_move?.speed_factor||1)*100));
-            const modal=cncDialog('Set maximum Run speed?');const note=document.createElement('p');note.textContent='Set Run speed to 300%? This requests three times the programmed feed rate, subject to machine limits. Check the cutter, material and workholding before increasing it.';modal.dialog.append(note);
+            const modal=cncDialog('Set maximum Rapid override?');const note=document.createElement('p');note.textContent='Set clearance rapid travel to 300%? Cutting feed remains controlled by measured RPM and chip load. Check fixtures and machine limits.';modal.dialog.append(note);
             modal.add('Set 300%',async()=>{modal.dialog.close();try{await applyRunSpeed(percent);}catch(error){homingNotice(error.message);}},'#b26a00');modal.add('Cancel',()=>modal.dialog.close());modal.open();
           }else applyRunSpeed(percent).catch(error=>homingNotice(error.message));
         }
         value.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();value.blur();}});
-        value.readOnly=true;value.setAttribute('role','button');value.title='Open Run speed editor';
-        value.addEventListener('click',()=>{const modal=cncDialog('Run speed'),row=document.createElement('label'),edit=document.createElement('input');row.textContent='Run speed (%) ';edit.type='number';edit.inputMode='decimal';edit.min='1';edit.max='300';edit.value=value.value;edit.setAttribute('aria-label','Run speed percent');row.append(edit);modal.dialog.append(row);modal.add('Apply',()=>{const n=Number(edit.value);if(!edit.value.trim()||!Number.isFinite(n)||n<1||n>300){edit.setCustomValidity('Enter 1 to 300 percent');edit.reportValidity();return;}modal.dialog.close();requestRunSpeed(n);});modal.add('Cancel',()=>modal.dialog.close());modal.open();});
+        value.readOnly=true;value.setAttribute('role','button');value.title='Open Rapid travel override editor';
+        value.addEventListener('click',()=>{const modal=cncDialog('Rapid travel override'),row=document.createElement('label'),edit=document.createElement('input');row.textContent='Rapid (%) ';edit.type='number';edit.inputMode='decimal';edit.min='1';edit.max='300';edit.value=value.value;edit.setAttribute('aria-label','Rapid travel percent');row.append(edit);modal.dialog.append(row);modal.add('Apply',()=>{const n=Number(edit.value);if(!edit.value.trim()||!Number.isFinite(n)||n<1||n>300){edit.setCustomValidity('Enter 1 to 300 percent');edit.reportValidity();return;}modal.dialog.close();requestRunSpeed(n);});modal.add('Cancel',()=>modal.dialog.close());modal.open();});
         const buttons={};
         for(const [action,label] of [['minus','▼'],['plus','▲'],['min','Min'],['half','50%'],['max','Max']]){
           const button=document.createElement('button');button.type='button';button.textContent=label;button.dataset.lowriderRunAction=action;

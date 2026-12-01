@@ -1,0 +1,84 @@
+import importlib.util
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+sys.modules.setdefault("termios", types.SimpleNamespace())
+package = types.ModuleType("moonraker.components")
+package.__path__ = []
+sys.modules["moonraker"] = types.ModuleType("moonraker")
+sys.modules["moonraker.components"] = package
+common = types.ModuleType("moonraker.common")
+common.RequestType = types.SimpleNamespace(GET="GET", POST="POST")
+sys.modules["moonraker.common"] = common
+path = Path(__file__).resolve().parents[1] / "moonraker" / "cnc_spindle.py"
+spec = importlib.util.spec_from_file_location("moonraker.components.cnc_spindle_test", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+
+class Pwm:
+    pulse_us = 1200.0
+    def set_pulse(self, value): self.pulse_us = value
+    def stop(self): self.pulse_us = 1000.0
+    def _duty_ns(self, value): return int(value * 1000)
+
+
+class Telemetry:
+    def read_available(self): return []
+
+
+def settings():
+    return types.SimpleNamespace(
+        minimum_rpm=2700.0, maximum_rpm=20700.0, stop_us=1000.0,
+        startup_us=1175.0, minimum_run_us=1020.0, maximum_run_us=2000.0,
+        rpm_tolerance=100.0, telemetry_timeout_s=1.0,
+        maximum_temperature_c=75.0, temperature_warning_c=70.0,
+        minimum_feed_percent=10.0, frequency_hz=100.0,
+        kernel_period_ns=8990000, telemetry_pause_s=15.0,
+    )
+
+
+class PauseSpindleTest(unittest.TestCase):
+    def controller(self):
+        ctl = module.SpindleController(settings(), Pwm(), Telemetry())
+        ctl.ready = True
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 0, 0)
+        ctl.last_frame_monotonic = module.time.monotonic()
+        return ctl
+
+    def test_pause_stop_preserves_and_resume_restores(self):
+        ctl = self.controller()
+        ctl.start_rpm(16000)
+        ctl.set_overrides(95, 90)
+        ctl.force_stop("battery", preserve_resume=True)
+        self.assertEqual(ctl.pwm.pulse_us, 1000)
+        self.assertTrue(ctl.restart_required)
+        self.assertEqual(ctl.resume_programmed_rpm, 16000)
+        ctl.start_rpm(16000)
+        self.assertFalse(ctl.restart_required)
+        self.assertEqual(ctl.target_rpm, 15200)
+        self.assertEqual(ctl.chip_load_override_percent, 90)
+
+    def test_normal_stop_clears_recovery(self):
+        ctl = self.controller()
+        ctl.start_rpm(12000)
+        ctl.force_stop("end", preserve_resume=True)
+        ctl.force_stop("M5")
+        self.assertFalse(ctl.restart_required)
+        self.assertEqual(ctl.resume_programmed_rpm, 0)
+
+    def test_wait_status_parent_is_created(self):
+        with tempfile.TemporaryDirectory() as root:
+            adapter = object.__new__(module.CNCSpindle)
+            adapter.controller = self.controller()
+            adapter.wait_status_path = Path(root) / "missing" / "status.json"
+            adapter._publish_wait_status()
+            self.assertTrue(adapter.wait_status_path.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

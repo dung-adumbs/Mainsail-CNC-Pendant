@@ -76,7 +76,7 @@
  }
  function runBytes(data,percent){
   if(!finite(percent)||percent<1||percent>300)throw Error('Choose a starting run speed from1to300%.');
-  const text=new TextDecoder('utf-8',{fatal:true}).decode(data);if(!/^; CNC_ROLLUP_VERSION: 1\r?$/m.test(text))throw Error('Starting-speed selection requires a prepared Pendant program.');
+  const text=new TextDecoder('utf-8',{fatal:true}).decode(data);
   if(text.split(/\r?\n/).some(line=>/^M220\b/.test(line)&&!/^M220\s+S[\d.]+\s*$/.test(line)))throw Error('An unsupported programmed override requires separate review.');
   let count=0;const output=text.replace(/^M220[ \t]+S([\d.]+)[ \t]*(?=\r?$)/gm,(line,value)=>{let replacement;if(count++>0){if(Number(value)!==100)throw Error('A later programmed override requires separate review.');replacement='; reset';}else replacement='M220 S'+percent;return replacement.padEnd(line.length,' ');});
   if(!count)throw Error('Prepared startup override is missing.');return new TextEncoder().encode(output);
@@ -96,7 +96,7 @@
   // loading; retry until a complete model exists.
   if((name===filename&&model)||name===loading||Date.now()<retryAfter)return;loading=name;error='';window.CncRunUI.current=null;try{const r=await fetch('/server/files/gcodes/'+name.split('/').map(encodeURIComponent).join('/'),{cache:'no-store',signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error('Cannot read run metadata');const bytes=new Uint8Array(await r.arrayBuffer());if(bytes.length>64*1024*1024)throw Error('Program too large for live estimates');const built=build(bytes),hash=window.CncProjects?.model?.sha256?.(bytes);if(!hash)throw Error('Run checksum support unavailable; retrying.');try{const cfg=(await ui.api('/printer/objects/query?configfile')).status?.configfile?.config?.printer;window.CncRunLimits={maxZ:Number(cfg?.max_z_velocity)};}catch(_){}if(loading!==name)return;model=built;fileHash=hash;filename=name;signature='';retryAfter=0;loadedAt=Date.now();}catch(e){if(loading!==name)return;error=e.message;filename=name;fileHash='';model=null;retryAfter=Date.now()+2000;}finally{if(loading===name)loading='';}}
  function cells(bar){
-  let grid=$('#pendant-speed-cells');if(grid)return grid;grid=el('div');grid.id='pendant-speed-cells';for(const [key,label] of [['programmed','Programmed'],['override','Run speed'],['adjusted','Adjusted'],['live','Live']]){const cell=el('div');cell.append(el('small',label));const value=el('strong','—');value.dataset.speed=key;cell.append(value);grid.append(cell);}bar.append(grid);return grid;
+  let grid=$('#pendant-speed-cells');if(grid)return grid;grid=el('div');grid.id='pendant-speed-cells';for(const [key,label] of [['programmed','Commanded feed'],['override','Rapid %'],['adjusted','Effective feed'],['live','Live motion']]){const cell=el('div');cell.append(el('small',label));const value=el('strong','—');value.dataset.speed=key;cell.append(value);grid.append(cell);}bar.append(grid);return grid;
  }
  function updateSpeeds(s,bar){
   const grid=cells(bar),ready=s?.webhooks?.state==='ready',valid=x=>ready&&finite(x),values=speedValues(s,window.CncSettings?.get('velocityTime')==='min',window.CncSettings?.get('units')||'mm');

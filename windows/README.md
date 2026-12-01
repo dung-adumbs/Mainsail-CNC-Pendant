@@ -17,6 +17,14 @@ The launcher sends no CNC commands. The live Pendant and native Mainsail pages
 retain their normal functionality. Closing the window does not stop a machine job.
 The Pi and network connection are still required. This is not an offline controller.
 
+The Python browser shell also includes **SVG → G-code** in its bottom bar. It
+converts SVG paths and basic shapes locally on the PC, fits them to A4 or Letter
+paper, optionally sorts strokes, previews the result and writes `PEN_UP` /
+`PEN_DOWN` G-code. **Save G-code** keeps a local copy. **Upload to Pendant** only
+adds the generated file to Moonraker's G-code files; it never prepares, starts,
+homes, jogs or changes offsets. Convert text to paths in the artwork application
+before importing it.
+
 ## Install and build
 
 The lightweight browser shell is the recommended tester path when Python is

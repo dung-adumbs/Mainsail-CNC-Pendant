@@ -5,7 +5,7 @@ if(!(Test-Path -LiteralPath $PythonwPath) -or [IO.Path]::GetFileName($PythonwPat
 $destination=Join-Path $env:LOCALAPPDATA 'Programs\MainsailCNCPendant\BrowserShell'
 $data=Join-Path $env:LOCALAPPDATA 'MainsailCNCPendant'
 $config=Join-Path $data 'pc-settings.json'
-$names=@('browser_app.py','browser-app.html','browser-app.js','icon.svg','icon.ico')
+$names=@('browser_app.py','browser-app.html','browser-app.js','svg-converter.js','icon.svg','icon.ico')
 $hashes=@{};foreach($name in $names){$hashes[$name]=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $name)).Hash}
 $start=Join-Path ([Environment]::GetFolderPath('Programs')) 'CNC Pendant'
 $links=@((Join-Path ([Environment]::GetFolderPath('Desktop')) 'CNC Pendant.lnk'),(Join-Path $start 'CNC Pendant.lnk'))

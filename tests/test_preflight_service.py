@@ -1,5 +1,6 @@
 import asyncio,copy,hashlib,importlib.util,json,sys,tempfile,types,unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import AsyncMock
 ROOT=Path(__file__).resolve().parents[1]/'moonraker'
 for name in ['mockmoon','mockmoon.components']:
@@ -14,8 +15,8 @@ class Request:
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
  async def asyncSetUp(self):
   self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);root=Path(self.temp.name);p=root/'test.gcode';p.write_text('G90\nG1 X10 Y20 Z5\nPAUSE_BASE\nG1 Z-2\nG1 X30\n')
-  self.c=c=service.CNCPreflight.__new__(service.CNCPreflight);c.root=root;c.model=scan.scan_file(p);c.job={'id':'stage','filename':p.name};c.generation=1;c.action_lock=asyncio.Lock();c.bounds_cache={};c.initial_machine=[0,0,10];c.server=types.SimpleNamespace(lookup_component=lambda name:types.SimpleNamespace(get_item=AsyncMock(return_value=[])),error=lambda message,*args:ValueError(message));c.profile_path=root/'profile.json';c.profile_path.write_text(json.dumps({'macro_sha256':{'gcode_macro TEST':hashlib.sha256(b'ok').hexdigest()}}))
-  self.s={'webhooks':{'state':'ready'},'toolhead':{'homed_axes':'xyz','print_time':10,'estimated_print_time':100,'axis_minimum':[0]*3,'axis_maximum':[100]*3},'gcode_move':{'position':[0,0,10],'gcode_position':[0,0,10]},'print_stats':{'state':'standby','filename':'test.gcode'},'pause_resume':{'is_paused':False},'virtual_sdcard':{'is_active':False},'configfile':{'config':{'gcode_macro TEST':{'gcode':'ok'}}},'gcode_macro _CLIENT_VARIABLE':{'user_resume_macro':'CNC_RESUME_ORDERED'}}
+  self.c=c=service.CNCPreflight.__new__(service.CNCPreflight);c.root=root;c.directory=root/'cache';c.directory.mkdir();c.model=scan.scan_file(p);c.job={'id':'stage','filename':p.name};c.generation=1;c.action_lock=asyncio.Lock();c.scan_lock=asyncio.Lock();c.bounds_cache={};c.initial_machine=[0,0,10];self.spindle=types.SimpleNamespace(prepare_job_resume=AsyncMock(return_value={'ready':True}));self.database=types.SimpleNamespace(get_item=AsyncMock(return_value=[]));c.server=types.SimpleNamespace(lookup_component=lambda name:self.spindle if name=='cnc_spindle' else self.database,error=lambda message,*args:ValueError(message));c.profile_path=root/'profile.json';c.profile_path.write_text(json.dumps({'macro_sha256':{'gcode_macro TEST':hashlib.sha256(b'ok').hexdigest()}}))
+  self.s={'webhooks':{'state':'ready'},'toolhead':{'homed_axes':'xyz','print_time':10,'estimated_print_time':100,'axis_minimum':[0]*3,'axis_maximum':[100]*3},'gcode_move':{'position':[0,0,10],'gcode_position':[0,0,10]},'print_stats':{'state':'standby','filename':'test.gcode'},'pause_resume':{'is_paused':False},'virtual_sdcard':{'is_active':False},'configfile':{'config':{'gcode_macro TEST':{'gcode':'ok'}}},'gcode_macro M3':{'last_rpm':12000},'gcode_macro _CLIENT_VARIABLE':{'user_resume_macro':'CNC_RESUME_ORDERED'}}
   c._snapshot=AsyncMock(side_effect=lambda *args,**kw:copy.deepcopy(self.s));c.api=types.SimpleNamespace(run_gcode=AsyncMock())
  async def test_stage_speed_copy_reuses_exact_geometry(self):
   source=self.c.root/'test.gcode';source.write_bytes(b'; CNC_ROLLUP_VERSION: 1\nG90\nM220 S100\nG1 X10 Y20 Z5\nPAUSE_BASE\nM220 S100\nG1 Z-2\n')
@@ -26,6 +27,13 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
   full=scan.scan_file(target);self.assertEqual(self.c.model.sections,full.sections);self.assertEqual(self.c.model.coords,full.coords)
   target.write_bytes(payload.replace(b'X10',b'X90'));self.assertIsNone(scan.reuse_speed_only_analysis(source,target,original))
   target.write_bytes(payload);source.write_bytes(source.read_bytes().replace(b'Y20',b'Y90'));self.assertIsNone(scan.reuse_speed_only_analysis(source,target,original))
+ def test_speed_reuse_streams_large_files(self):
+  payload=(b'; CNC_ROLLUP_VERSION: 1\nM220 S100\nG90\n'+b'G1 X1 Y2 F300\n'*150000)
+  source=self.c.root/'large.gcode';target=self.c.root/'large-run.gcode';source.write_bytes(payload);target.write_bytes(payload.replace(b'M220 S100',b'M220 S075',1))
+  original=scan.scan_file(source)
+  with mock.patch.object(Path,'read_bytes',side_effect=AssertionError('reuse must stream')):
+   reused=scan.reuse_speed_only_analysis(source,target,original)
+  self.assertIsNotNone(reused);self.assertEqual(reused.sha256,hashlib.sha256(target.read_bytes()).hexdigest())
  async def test_keepout_overlap_blocks_start(self):
   blocks=[dict(name='Clamp',enabled=True,xmin=0,xmax=100,ymin=0,ymax=100,safeZ=100,margin=0)]
   self.c.server.lookup_component=lambda name:types.SimpleNamespace(get_item=AsyncMock(return_value=blocks))
@@ -39,6 +47,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
   self.s['pause_resume']['is_paused']=True;self.s['print_stats']['state']='paused';self.s['gcode_move']={'position':[10,20,20],'gcode_position':[10,20,20-zoffset]};self.s['gcode_macro PAUSE_BASE']={'valid':True,'machine_x':10,'machine_y':20,'work_z':5,'origin_x':0,'origin_y':0,'file_position':self.c.model.sections[1]['start']}
  async def test_start_success_is_bound_and_single_script(self):
   self.assertTrue((await self.c._check(self.s))['approved']);await self.c._start(Request(stage_id='stage'));script=self.c.api.run_gcode.call_args_list[0].args[0];self.assertIn('SDCARD_PRINT_FILE FILENAME="test.gcode"',script);self.assertIn('VARIABLE=machine_z VALUE=10.',script);self.assertEqual(self.c.api.run_gcode.call_count,2)
+ async def test_start_ignores_removed_generic_run_speed(self):
+  await self.c._start(Request(stage_id='stage',run_percent='50'))
+  script=self.c.api.run_gcode.call_args_list[0].args[0]
+  self.assertNotIn('VARIABLE=run_percent',script)
+  self.assertIn('SDCARD_PRINT_FILE FILENAME="test.gcode"',script)
  async def test_resume_selected_override_changes_captured_factor_before_resume(self):
   self.paused();await self.c._resume(Request(stage_id='stage',run_percent='20'));await self.c.operation_task
   script=self.c.api.run_gcode.call_args_list[0].args[0];self.assertIn('MACRO=PAUSE_BASE VARIABLE=factor VALUE=0.200000000',script);self.assertTrue(script.endswith('RESUME'))

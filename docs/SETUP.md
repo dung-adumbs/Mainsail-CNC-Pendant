@@ -20,9 +20,9 @@ Current Start/Resume requires the custom Moonraker scanner, reviewed macro profi
 
 ## Controller examples
 
-`cnc-macros.cfg` is the **LowRider reference**, not a universal profile. Inspect homing direction/order, pause lift and saved-state restoration. `work-light.cfg` contains an example physical pin and save-variable path; change them for your hardware. Keep one `[save_variables]` instance only.
+`cnc_macros.cfg` is the **LowRider reference**, not a universal profile. Inspect homing direction/order, pause lift and saved-state restoration. `work-light.cfg` contains an example physical pin and save-variable path; change them for your hardware. Keep one `[save_variables]` instance only.
 
-`job-speed-policy.cfg` wraps M220 to persist its value and wraps SDCARD_PRINT_FILE to invoke START_JOB. START_JOB must cap the actual factor:
+`cnc_job_speed_policy.cfg` wraps M220 to persist the rapid override and wraps SDCARD_PRINT_FILE to invoke START_JOB. START_JOB must cap the actual factor:
 
 ```ini
 [gcode_macro START_JOB]

@@ -1,4 +1,4 @@
-import importlib.util, pathlib, unittest
+import importlib.util, pathlib, tempfile, unittest
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('travel',ROOT/'moonraker/cnc_travel_optimize.py');travel=importlib.util.module_from_spec(spec);spec.loader.exec_module(travel)
 HEADER='; CNC_PENDANT_OPTIMIZER: V1\n; CNC_POST_VERSION: Test 0.5\n; CNC_TRAVEL_CLEARANCE_MM: 5\nG90\nG21\n'
@@ -23,6 +23,9 @@ class Travel(unittest.TestCase):
   result,report=self.run_program();text=result.decode();self.assertEqual(report['changed_moves'],3)
   self.assertIn('G1 X10 Y0 Z10 F3000',text);self.assertIn('G1 Z10 F180',text)
   self.assertIn('G1 Z-1 F75',text);self.assertIn('G1 X20 F200',text);self.assertIn('G1 X25 F200',text)
+  self.assertIn('CNC_SPINDLE_FEED_MODE CUT=0\n; CNC_MOVE: UNKNOWN',text)
+  self.assertIn('CNC_SPINDLE_FEED_MODE CUT=1\n; CNC_MOVE: PLUNGE',text)
+  self.assertGreaterEqual(report['feed_mode_changes'],4)
   before=[line.rsplit(' F',1)[0] for line in PROGRAM.splitlines() if line.startswith('G1')]
   after=[line.rsplit(' F',1)[0] for line in text.splitlines() if line.startswith('G1')];self.assertEqual(before,after)
  def test_legacy_and_future_headers_rejected(self):
@@ -63,10 +66,22 @@ class Travel(unittest.TestCase):
   result,_=self.run_program()
   with self.assertRaises(ValueError):travel.optimize_bytes(result,3000,180)
  def test_nonfinite_rates_rejected(self):
-  for rate in [float('nan'),float('inf'),0,-1,30001]:
+  for rate in [float('nan'),float('inf'),0,-1,120001]:
    with self.assertRaises(ValueError):travel.optimize_bytes(PROGRAM.encode(),rate,180)
  def test_unknown_start_preserved(self):
   result,_=self.run_program();self.assertIn('G1 X0 Y0 Z10 F100',result.decode())
  def test_header_original_not_modified(self):
   original=PROGRAM.encode();result,report=self.run_program();self.assertEqual(original,PROGRAM.encode());self.assertNotEqual(report['source_sha256'],report['output_sha256']);self.assertIn(b'CNC_OPTIMIZED:',result)
+ def test_streaming_file_matches_byte_optimizer(self):
+  expected,expected_report=self.run_program()
+  with tempfile.TemporaryDirectory() as folder:
+   source=pathlib.Path(folder)/'source.gcode';target=pathlib.Path(folder)/'target.gcode';source.write_bytes(PROGRAM.encode())
+   report=travel.optimize_file(source,3000,180,target)
+   self.assertEqual(target.read_bytes(),expected);self.assertEqual(report,expected_report)
+ def test_streaming_preview_writes_nothing(self):
+  with tempfile.TemporaryDirectory() as folder:
+   source=pathlib.Path(folder)/'source.gcode';source.write_bytes(PROGRAM.encode())
+   report=travel.optimize_file(source,3000,180)
+   self.assertEqual(report['source_sha256'],__import__('hashlib').sha256(PROGRAM.encode()).hexdigest())
+   self.assertEqual([p.name for p in pathlib.Path(folder).iterdir()],['source.gcode'])
 if __name__=='__main__':unittest.main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare GPIO18 hardware PWM for CNC spindle
+After=sysinit.target
+Before=moonraker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ ! -d /sys/class/pwm/pwmchip0/pwm0 ]; then echo 0 > /sys/class/pwm/pwmchip0/export; fi; i=0; while [ ! -d /sys/class/pwm/pwmchip0/pwm0 ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; test -d /sys/class/pwm/pwmchip0/pwm0; for f in enable period duty_cycle polarity; do if [ -e /sys/class/pwm/pwmchip0/pwm0/$f ]; then chgrp gpio /sys/class/pwm/pwmchip0/pwm0/$f; chmod g+rw /sys/class/pwm/pwmchip0/pwm0/$f; fi; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

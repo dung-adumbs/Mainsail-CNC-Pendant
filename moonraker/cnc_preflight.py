@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio, datetime, hashlib, json, math, pathlib, uuid, logging, os
 from ..common import RequestType
 from .cnc_gcode_scan import scan_file, reuse_speed_only_analysis, metadata_from_header, fingerprints, evaluate_bounds, thumbnail_data_url, keepout_interferences
-from .cnc_travel_optimize import inspect_header, optimize_bytes, MAX_BYTES
+from .cnc_travel_optimize import inspect_header, optimize_file, MAX_BYTES
 from .cnc_health import CNCHealth
 
 class CNCPreflight:
@@ -66,7 +66,7 @@ class CNCPreflight:
         if any(word in filename.lower() for word in ['quarantine','old-machine-origin']):raise self.server.error('Archived files cannot be staged',400)
         return path
     async def _snapshot(self,config=False):
-        objects={name:None for name in ['webhooks','toolhead','gcode_move','print_stats','pause_resume','virtual_sdcard','idle_timeout','gcode_macro PAUSE_BASE','gcode_macro _CNC_PREFLIGHT_STATE','gcode_macro _CLIENT_VARIABLE']}
+        objects={name:None for name in ['webhooks','toolhead','gcode_move','print_stats','pause_resume','virtual_sdcard','idle_timeout','gcode_macro PAUSE_BASE','gcode_macro M3','gcode_macro _CNC_PREFLIGHT_STATE','gcode_macro _CLIENT_VARIABLE']}
         if config:objects['configfile']=['config']
         return await self.api.query_objects(objects)
     def _idle_reason(self,s,paused=False):
@@ -148,7 +148,7 @@ class CNCPreflight:
             mode=request.get_str('mode');filename=request.get_str('filename');path=self._path(filename)
             try:xy=float(request.get_str('xy_feed'));z=float(request.get_str('z_feed'))
             except (TypeError,ValueError):raise self.server.error('Enter travel rates in mm/min.',400)
-            if not math.isfinite(xy) or not math.isfinite(z) or not 1<=xy<=30000 or not 1<=z<=3000:raise self.server.error('Invalid travel rates.',400)
+            if not math.isfinite(xy) or not math.isfinite(z) or not 1<=xy<=120000 or not 1<=z<=120000:raise self.server.error('Invalid travel rates.',400)
             if mode not in ['preview','create']:raise self.server.error('Choose preview or create.',400)
             prior=getattr(self,'optimization',{})
             if mode=='create' and (prior.get('state')!='preview' or prior.get('id')!=request.get_str('preview_id') or prior.get('source')!=filename or prior.get('xy_feed')!=xy or prior.get('z_feed')!=z):raise self.server.error('Preview these exact settings first.',409)
@@ -161,25 +161,29 @@ class CNCPreflight:
         try:
             def prepare():
                 if path.stat().st_size>MAX_BYTES:raise ValueError('File exceeds the 64 MiB optimization limit.')
-                with path.open('rb') as source:data=source.read(MAX_BYTES+1)
-                if expected and hashlib.sha256(data).hexdigest()!=expected:raise ValueError('Source changed since preview. Preview it again.')
                 # Account for both current and explicitly programmed run overrides.
                 import re
                 factors=[1.,s.get('gcode_move',{}).get('speed_factor',1.)]
-                factors += [float(v)/100 for v in re.findall(rb'^\s*M220\s+S([\d.]+)\s*(?:;.*)?$',data,re.M|re.I)]
+                override=re.compile(rb'^\s*M220\s+S([\d.]+)\s*(?:;.*)?$',re.I)
+                with path.open('rb') as source:
+                    for line in source:
+                        match=override.match(line)
+                        if match:factors.append(float(match.group(1))/100)
                 factor=max(factors);tool=s.get('toolhead',{});printer=s.get('configfile',{}).get('config',{}).get('printer',{})
                 maximum=float(tool.get('max_velocity',printer.get('max_velocity',0)));zmaximum=float(printer.get('max_z_velocity',maximum))
                 if maximum<=0 or zmaximum<=0:raise ValueError('Machine velocity limits are unavailable.')
                 if xy*factor>maximum*60+.001 or z*factor>zmaximum*60+.001:raise ValueError('Travel rate exceeds machine velocity limits after run-speed override. Lower the travel rates or override and preview again.')
-                return optimize_bytes(data,xy,z)
-            payload,report=await asyncio.to_thread(prepare)
+                target=None
+                if expected:
+                    folder=self.root/'cnc_optimized';folder.mkdir(exist_ok=True)
+                    if folder.is_symlink() or folder.resolve().parent!=self.root:raise ValueError('Unsafe output directory.')
+                    target=folder/(path.stem[:80]+'-travel-'+identity[:10]+'.gcode')
+                report=optimize_file(path,xy,z,target,expected)
+                return target,report
+            target,report=await asyncio.to_thread(prepare)
             if expected:
+                # Recheck idle state before publishing the completed copy to the UI.
                 self._optimization_idle(await self._snapshot())
-                folder=self.root/'cnc_optimized';folder.mkdir(exist_ok=True)
-                if folder.is_symlink() or folder.resolve().parent!=self.root:raise ValueError('Unsafe output directory.')
-                name=path.stem[:80]+'-travel-'+identity[:10]+'.gcode';target=folder/name
-                # Never overwrite source or a previous optimized file.
-                with target.open('xb') as output:output.write(payload)
                 filename=target.relative_to(self.root).as_posix()
                 self.optimization={**self.optimization,**report,'state':'created','filename':filename,'message':'Copy created. Stage & verify it before Start.'}
             else:self.optimization={**self.optimization,**report,'state':'preview','message':'Preview only; no file written.'}
@@ -307,6 +311,11 @@ class CNCPreflight:
             blocks=await self.server.lookup_component('database').get_item('lowrider','keepout',[])
             if hashlib.sha256(json.dumps(blocks,sort_keys=True).encode()).hexdigest()!=result.get('keepout_sha256'):raise self.server.error('Keep-out settings changed during verification. Verify again.',409)
             gm=fresh['gcode_move'];offset=[a-b for a,b in zip(gm['position'][:3],gm['gcode_position'][:3])]
+            if resume:
+                rpm=float(fresh.get('gcode_macro M3',{}).get('last_rpm',0.0))
+                if rpm < 3000:raise self.server.error('Resume blocked: no saved spindle RPM. Job remains paused.',409)
+                try:await self.server.lookup_component('cnc_spindle').prepare_job_resume(rpm)
+                except Exception as error:raise self.server.error('Spindle restart failed: '+str(error),409)
             commands=[]
             for i,axis in enumerate('xyz'):
                 commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=offset_{axis} VALUE={offset[i]:.9f}')

@@ -9,6 +9,8 @@ import subprocess
 import threading
 import urllib.parse
 import urllib.request
+import urllib.error
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 19758
@@ -17,6 +19,7 @@ ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "MainsailCNCPendant"
 CONFIG = DATA / "pc-settings.json"
 DEFAULTS = dict(address="", layout="compact", fit=True, awake=True, fullscreen=False)
+MAX_GCODE_BYTES = 40 * 1024 * 1024
 
 
 def address(raw):
@@ -107,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"app": "mainsail-cnc-pc-v1", "settings": read_settings(), "token": self.server.token})
             except Exception as error:
                 return self.reply(200, {"app": "mainsail-cnc-pc-v1", "settings": dict(DEFAULTS), "token": self.server.token, "error": str(error)})
-        assets = {"/": ("browser-app.html", "text/html; charset=utf-8"), "/app.js": ("browser-app.js", "application/javascript; charset=utf-8"), "/icon.svg": ("icon.svg", "image/svg+xml")}
+        assets = {"/": ("browser-app.html", "text/html; charset=utf-8"), "/app.js": ("browser-app.js", "application/javascript; charset=utf-8"), "/svg-converter.js": ("svg-converter.js", "application/javascript; charset=utf-8"), "/icon.svg": ("icon.svg", "image/svg+xml")}
         if path not in assets:
             return self.reply(404, {"error": "Not found."})
         name, kind = assets[path]
@@ -116,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.host_ok() or self.headers.get("Origin") != self.server.origin or not hmac.compare_digest(self.headers.get("X-PC-App-Token", ""), self.server.token):
             return self.reply(403, {"error": "Open settings from the PC app."})
+        if self.path == "/api/svg/upload":
+            return self.upload_gcode()
         if self.path != "/api/settings":
             return self.reply(404, {"error": "Not found."})
         try:
@@ -127,6 +132,45 @@ class Handler(BaseHTTPRequestHandler):
                 result = save_settings(raw)
             return self.reply(200, {"settings": result})
         except (ValueError, OSError) as error:
+            return self.reply(400, {"error": str(error)})
+
+    def upload_gcode(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_GCODE_BYTES + 65536:
+                raise ValueError("Generated file is too large to upload.")
+            raw = json.loads(self.rfile.read(length))
+            if type(raw) is not dict or set(raw) != {"filename", "gcode"}:
+                raise ValueError("Invalid generated-file request.")
+            filename = str(raw["filename"]).strip()
+            if (not filename.lower().endswith(".gcode") or filename in (".gcode", "..gcode")
+                    or any(c in filename for c in '/\\\0') or len(filename) > 180):
+                raise ValueError("Use a simple .gcode filename.")
+            payload = str(raw["gcode"]).encode("utf-8")
+            if not payload or len(payload) > MAX_GCODE_BYTES:
+                raise ValueError("Generated file is empty or too large.")
+            settings = read_settings()
+            boundary = "----CncPendant" + uuid.uuid4().hex
+            parts = []
+            for name, value in (("root", "gcodes"),):
+                parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").encode())
+            parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: text/plain\r\n\r\n").encode() + payload + b"\r\n")
+            parts.append(f"--{boundary}--\r\n".encode())
+            body = b"".join(parts)
+            request = urllib.request.Request(
+                settings["address"] + "/server/files/upload", data=body, method="POST",
+                headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+            with urllib.request.urlopen(request, timeout=60) as response:
+                result = json.load(response)
+            item = result.get("result", {}).get("item", {})
+            return self.reply(200, {"filename": item.get("path", filename), "bytes": len(payload)})
+        except urllib.error.HTTPError as error:
+            try:
+                detail = json.loads(error.read()).get("error", {}).get("message")
+            except Exception:
+                detail = None
+            return self.reply(502, {"error": detail or "The Pi rejected the upload."})
+        except (ValueError, OSError, json.JSONDecodeError) as error:
             return self.reply(400, {"error": str(error)})
 
 
