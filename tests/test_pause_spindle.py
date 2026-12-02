@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import sys
 import tempfile
@@ -78,6 +79,34 @@ class PauseSpindleTest(unittest.TestCase):
             adapter.wait_status_path = Path(root) / "missing" / "status.json"
             adapter._publish_wait_status()
             self.assertTrue(adapter.wait_status_path.is_file())
+
+    def endpoint_adapter(self, job_state="standby"):
+        adapter = object.__new__(module.CNCSpindle)
+        adapter.controller = self.controller()
+        adapter.lock = asyncio.Lock()
+        adapter.klippy_context = {"job_state": job_state}
+        adapter.telemetry_log_path = Path("telemetry.csv")
+        adapter._publish_wait_status = lambda: None
+
+        async def refresh():
+            return None
+
+        adapter._refresh_klippy_context = refresh
+        return adapter
+
+    def test_stop_endpoint_returns_status_after_stopping(self):
+        adapter = self.endpoint_adapter()
+        adapter.controller.start_rpm(12000)
+        result = asyncio.run(adapter._stop(object()))
+        self.assertEqual(result["state"], "stopped")
+        self.assertEqual(result["pwm_us"], 1000.0)
+
+    def test_pause_endpoint_returns_status_for_paused_job(self):
+        adapter = self.endpoint_adapter("paused")
+        adapter.controller.start_rpm(12000)
+        result = asyncio.run(adapter._pause_spindle(object()))
+        self.assertEqual(result["state"], "stopped")
+        self.assertTrue(result["restart_required"])
 
 
 if __name__ == "__main__":

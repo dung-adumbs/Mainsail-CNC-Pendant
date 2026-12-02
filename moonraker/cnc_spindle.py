@@ -764,7 +764,7 @@ class CNCSpindle:
         async with self.lock:
             self.controller.force_stop(message, preserve_resume=active)
             self._publish_wait_status()
-            return await self._status(request)
+            return await self._status(None)
 
     async def _override(self, request) -> dict:
         async with self.lock:
