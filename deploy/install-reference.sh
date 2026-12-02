@@ -24,6 +24,7 @@ fi
 config_dir="$pi_home/printer_data/config"
 mainsail_dir="$pi_home/mainsail"
 moonraker_dir="$pi_home/moonraker/moonraker/components"
+klipper_extras_dir="$pi_home/klipper/klippy/extras"
 
 declare -a mappings=(
   "moonraker/cnc_spindle.py|$moonraker_dir/cnc_spindle.py"
@@ -31,6 +32,7 @@ declare -a mappings=(
   "moonraker/cnc_gcode_scan.py|$moonraker_dir/cnc_gcode_scan.py"
   "moonraker/cnc_travel_optimize.py|$moonraker_dir/cnc_travel_optimize.py"
   "moonraker/cnc_health.py|$moonraker_dir/cnc_health.py"
+  "klipper/cnc_spindle_wait.py|$klipper_extras_dir/cnc_spindle_wait.py"
   "examples/lowrider-v4/cnc_macros.cfg|$config_dir/cnc_macros.cfg"
   "examples/lowrider-v4/cnc_spindle_gcode.cfg|$config_dir/cnc_spindle_gcode.cfg"
   "examples/lowrider-v4/cnc_job_speed_policy.cfg|$config_dir/cnc_job_speed_policy.cfg"

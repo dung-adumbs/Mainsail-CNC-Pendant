@@ -525,7 +525,10 @@ class CNCSpindle:
         )
         self.task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
-        self.wait_status_path = Path(config.get("wait_status_path", "/run/user/1000/cnc-spindle-status.json"))
+        self.wait_status_path = Path(config.get(
+            "wait_status_path",
+            str(Path.home() / "printer_data" / "comms" / "cnc-spindle-status.json"),
+        ))
         self.telemetry_log_path = Path(config.get(
             "telemetry_log_path", "/home/dunga/printer_data/logs/cnc-spindle-telemetry.csv"
         ))
