@@ -72,6 +72,25 @@ class PauseSpindleTest(unittest.TestCase):
         self.assertFalse(ctl.restart_required)
         self.assertEqual(ctl.resume_programmed_rpm, 0)
 
+    def test_operator_override_range_is_twenty_to_one_twenty(self):
+        ctl = self.controller()
+        ctl.start_rpm(12000)
+        ctl.set_overrides(20, 120)
+        self.assertEqual(ctl.target_rpm, 2700)
+        with self.assertRaises(ValueError):
+            ctl.set_overrides(19, 100)
+        with self.assertRaises(ValueError):
+            ctl.set_overrides(100, 121)
+
+    def test_manual_spindle_records_target_without_energizing_pwm(self):
+        ctl = self.controller()
+        ctl.set_spindle_mode("manual")
+        ctl.start_rpm(15000)
+        self.assertEqual(ctl.spindle_mode, "manual")
+        self.assertEqual(ctl.target_rpm, 15000)
+        self.assertEqual(ctl.pwm.pulse_us, 1000)
+        self.assertEqual(ctl.status()["state"], "manual")
+
     def test_wait_status_parent_is_created(self):
         with tempfile.TemporaryDirectory() as root:
             adapter = object.__new__(module.CNCSpindle)

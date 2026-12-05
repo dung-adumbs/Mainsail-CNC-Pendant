@@ -50,6 +50,7 @@ declare -a mappings=(
   "src/cnc-pendant-rollup.js|$mainsail_dir/cnc-pendant-rollup.js"
   "src/cnc-pendant-settings.js|$mainsail_dir/cnc-pendant-settings.js"
   "src/cnc-run.js|$mainsail_dir/cnc-run.js"
+  "src/cnc-operation.js|$mainsail_dir/cnc-operation.js"
   "src/cnc-spindle.js|$mainsail_dir/cnc-spindle.js"
   "src/cnc-battery.js|$mainsail_dir/cnc-battery.js"
   "src/cnc-chipload.js|$mainsail_dir/cnc-chipload.js"

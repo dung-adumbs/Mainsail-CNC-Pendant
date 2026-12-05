@@ -1,4 +1,4 @@
-"""Single-authority AM32 spindle controller for Moonraker.
+"""Single-authority CNC spindle controller for Moonraker.
 
 Owns hardware PWM, AM32 UART telemetry, safety state, and shaft-RPM control.
 GPL-3.0-or-later.
@@ -246,6 +246,7 @@ class SpindleController:
         self.last_frame_monotonic: Optional[float] = None
         self.target_rpm = 0.0
         self.programmed_rpm = 0.0
+        self.spindle_mode = "cnc"
         self.spindle_override_percent = 100.0
         self.chip_load_override_percent = 100.0
         self.resume_programmed_rpm = 0.0
@@ -341,6 +342,10 @@ class SpindleController:
         if self.target_rpm <= 0:
             self.warning = None
             return None
+        if self.spindle_mode == "manual":
+            self.state = "manual"
+            self.message = "Manual spindle selected; operator confirmation controls spindle readiness."
+            return None
         pause_reason = self._monitor_running_conditions(moment)
         if pause_reason:
             self.state = "warning"
@@ -371,6 +376,8 @@ class SpindleController:
         return pause_reason
 
     def can_start(self) -> bool:
+        if self.spindle_mode == "manual":
+            return self.ready
         return bool(
             self.ready
             and not self.telemetry_stale()
@@ -383,10 +390,10 @@ class SpindleController:
         self.target_rpm = min(self.settings.maximum_rpm, max(self.settings.minimum_rpm, requested))
 
     def set_overrides(self, spindle_percent: float, chip_percent: float) -> None:
-        if not math.isfinite(spindle_percent) or not 70.0 <= spindle_percent <= 110.0:
-            raise ValueError("Spindle override must be 70-110%.")
-        if not math.isfinite(chip_percent) or not 50.0 <= chip_percent <= 120.0:
-            raise ValueError("Chip-load override must be 50-120%.")
+        if not math.isfinite(spindle_percent) or not 20.0 <= spindle_percent <= 120.0:
+            raise ValueError("Spindle override must be 20-120%.")
+        if not math.isfinite(chip_percent) or not 20.0 <= chip_percent <= 120.0:
+            raise ValueError("Chip-load override must be 20-120%.")
         self.spindle_override_percent = spindle_percent
         self.chip_load_override_percent = chip_percent
         if self.programmed_rpm > 0:
@@ -408,7 +415,6 @@ class SpindleController:
         elif not already_active:
             self.spindle_override_percent = 100.0
             self.chip_load_override_percent = 100.0
-        start_pulse = self.pwm.pulse_us if already_active and self.pwm.pulse_us > self.settings.stop_us else self.settings.startup_us
         self.programmed_rpm = target_rpm
         self._update_target()
         self.direct_pwm_us = None
@@ -416,9 +422,23 @@ class SpindleController:
         self.warning = None
         self.pause_reason = None
         self.pause_sent = False
+        if self.spindle_mode == "manual":
+            self.pwm.stop()
+            self.state = "manual"
+            self.message = "Manual spindle target recorded; waiting on operator confirmation."
+            return
+        start_pulse = self.pwm.pulse_us if already_active and self.pwm.pulse_us > self.settings.stop_us else self.settings.startup_us
         self.pwm.set_pulse(start_pulse)
         self.state = "acquiring"
         self.message = "Inheriting active PWM and acquiring target RPM." if already_active else "Starting and acquiring target RPM."
+
+    def set_spindle_mode(self, mode: str) -> None:
+        if mode not in ("cnc", "manual"):
+            raise ValueError("Spindle mode must be cnc or manual.")
+        if self.target_rpm > 0 or self.programmed_rpm > 0:
+            raise RuntimeError("Stop the spindle before changing spindle mode.")
+        self.spindle_mode = mode
+        self.message = "CNC spindle selected." if mode == "cnc" else "Manual spindle selected."
 
     def hold_direct_pwm(self, pulse_us: float) -> None:
         if not math.isfinite(pulse_us) or not self.settings.minimum_run_us <= pulse_us <= self.settings.maximum_run_us:
@@ -443,7 +463,9 @@ class SpindleController:
         ratio = None
         target_ratio = None
         feed_percent = 100.0
-        if self.programmed_rpm > 0 and frame and not self.telemetry_stale():
+        if self.spindle_mode == "manual" and self.programmed_rpm > 0:
+            feed_percent = self.chip_load_override_percent
+        elif self.programmed_rpm > 0 and frame and not self.telemetry_stale():
             ratio = max(0.0, frame.shaft_rpm / self.programmed_rpm * 100.0)
             target_ratio = max(0.0, frame.shaft_rpm / self.target_rpm * 100.0)
             feed_percent = min(120.0, max(
@@ -491,6 +513,7 @@ class SpindleController:
             "pwm_period_ns": self.settings.kernel_period_ns,
             "pwm_duty_ns": self.pwm._duty_ns(self.pwm.pulse_us),
             "control_mode": "direct_pwm" if self.direct_pwm_us is not None else "closed_loop_rpm",
+            "spindle_mode": self.spindle_mode,
             "can_start": self.can_start(),
             "can_stop": self.ready,
             "minimum_rpm": self.settings.minimum_rpm,
@@ -540,6 +563,7 @@ class CNCSpindle:
         endpoints = (
             ("status", RequestType.GET),
             ("start", RequestType.POST),
+            ("mode", RequestType.POST),
             ("override", RequestType.POST),
             ("pause_spindle", RequestType.POST),
             ("pulse", RequestType.POST),
@@ -730,6 +754,19 @@ class CNCSpindle:
                 raise self.server.error(str(error), 409) from error
             return self.controller.status()
 
+    async def _mode(self, request) -> dict:
+        await self._refresh_klippy_context()
+        if self.klippy_context.get("job_state") == "printing":
+            raise self.server.error("Pause the job and stop the spindle before changing spindle mode.", 409)
+        async with self.lock:
+            try:
+                self.controller.set_spindle_mode(request.get_str("mode"))
+            except ValueError as error:
+                raise self.server.error(str(error), 400) from error
+            except RuntimeError as error:
+                raise self.server.error(str(error), 409) from error
+            return await self._status(request)
+
     async def _pulse(self, request) -> dict:
         async with self.lock:
             if request.get_str("confirm", "") != "ROUTER_CLEAR":
@@ -764,6 +801,9 @@ class CNCSpindle:
                     break
             else:
                 raise self.server.error("The job did not confirm Pause; spindle output was not changed.", 409)
+            # PAUSE_BASE schedules the protected retract.  Do not remove spindle
+            # power until that queued motion has actually completed.
+            await self.klippy_apis.run_gcode("M400")
         async with self.lock:
             self.controller.force_stop(message, preserve_resume=active)
             self._publish_wait_status()
@@ -804,6 +844,8 @@ class CNCSpindle:
             self.controller.start_rpm(float(target_rpm))
             effective_target = self.controller.target_rpm
             self._publish_wait_status()
+            if self.controller.spindle_mode == "manual":
+                return {"ready": True, "mode": "manual_confirmed", "actual_rpm": None}
         stable_since = None
         saturated_since = None
         deadline = time.monotonic() + 30.0

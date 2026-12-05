@@ -344,6 +344,8 @@ html[data-workspace=true] dialog.cnc-files-screen[data-docked]{display:flex;flex
 
 .cnc-spindle-job-controls{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;margin:4px 0 6px}.cnc-spindle-job-controls button{min-width:0;min-height:42px;padding:4px 2px;white-space:pre-line;font-size:10px;line-height:1.15}.cnc-spindle-job-controls [data-spindle-job=rpm]{grid-column:span 2}.cnc-spindle-job-controls .cnc-pause-spindle{grid-column:span 3;background:#805900;border-color:#e3b84d;color:#fff}.cnc-spindle-job-controls .cnc-pause-spindle:disabled{background:#333!important}.cnc-chip-button[hidden]{display:none!important}
 
+.cnc-operation-running{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:4px 0 7px}.cnc-operation-running button{min-width:0;min-height:48px;padding:5px;white-space:pre-line;font-size:11px;line-height:1.25}.cnc-operation-summary{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 14px}.cnc-operation-summary>div{display:contents}.cnc-operation-summary span{text-align:right;font-variant-numeric:tabular-nums}.cnc-operation-summary .cnc-operation-warning{grid-column:1/-1;color:#ffd36a}.cnc-spindle-mode{display:flex;gap:18px;align-items:center;margin:8px 0}.cnc-spindle-mode legend{font-weight:700}.cnc-operation-confirm{display:flex;gap:8px;align-items:center}.cnc-operation-dialog .dialog-actions [data-operation-pause]{background:#805900}.cnc-operation-dialog .dialog-actions [data-operation-stop]{background:#a51f28}
+
 /* Match XY button width within the wider Z columns; retain the existing central Z label. */
 #app #lowrider-horizontal-z[data-pendant-quadrant] button{width:calc(66.666667% + 6px);justify-self:center}
 

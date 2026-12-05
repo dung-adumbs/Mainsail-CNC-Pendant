@@ -65,10 +65,11 @@
   new MutationObserver(schedule).observe(document.documentElement,{childList:true,subtree:true});window.addEventListener('popstate',schedule);window.addEventListener('resize',schedule);mount();
 })();
 
-/* Pi-controlled AM32 spindle status and controls for standard Mainsail. */
+/* Retired standard-dashboard spindle card. Pendant owns the operator workflow. */
 (() => {
   if (window.CncEscTelemetryMounted) return;
   window.CncEscTelemetryMounted = true;
+  return;
   const css=document.createElement('style');css.textContent=`
     #cnc-esc-telemetry{background:#222;color:#eee;border-radius:6px;margin-bottom:12px;padding:9px 10px;font:14px Arial,sans-serif}
     #cnc-esc-telemetry h3{margin:0 0 2px;font-size:16px}
