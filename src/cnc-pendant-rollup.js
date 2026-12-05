@@ -3,6 +3,7 @@
  'use strict';
  const legacyCompletion='RESPOND MSG="Job complete. Turn router OFF manually."',spindleCompletion='RESPOND MSG="Job complete. Spindle stop commanded."';
  const clean=s=>String(s).replace(/[\r\n\x00-\x1f]/g,' ').slice(0,220);
+ const stable=value=>value&&typeof value==='object'?(Array.isArray(value)?'['+value.map(stable).join(',')+']':'{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+stable(value[key])).join(',')+'}'):JSON.stringify(value);
  function compile(project,sources,sha256){
   if(!project.reviewed_order||!Array.isArray(project.stages)||!project.stages.length||project.stages.length>24)throw Error('Save and review a project with 1–24 stages first.');
   if(sources.length!==project.stages.length)throw Error('Source count differs from the saved project.');
@@ -27,6 +28,10 @@
    // A single-tool source may legitimately change spindle speed between operations.
    const tools=[...new Set([...text.matchAll(/^; Tool (\d+):\s*(.*)$/gm)].map(m=>m[1]+': '+m[2].replace(/;\s*router\s+[-+\d.eE]+\s+RPM\s*$/i,'').trim()))];if(tools.length!==1)throw Error('Every source must identify exactly one tool.');
    const ops=[...text.matchAll(/^; CNC_OPERATION:\s*(.*)$/gm)].map(m=>m[1].trim());if(!ops.length)throw Error('Operation metadata is missing.');operations+=ops.length;
+   const operationRows=[...text.matchAll(/^; CNC_FUSION_OPERATION_V1:\s*(.*)$/gm)].map(match=>{try{return JSON.parse(match[1]);}catch(_){return null;}}).filter(Boolean);
+   const physicalTools=[...new Set(operationRows.filter(row=>row.tool&&Number.isFinite(Number(row.tool.number))&&row.tool.type&&row.tool.geometry).map(row=>stable({number:Number(row.tool.number),type:String(row.tool.type),geometry:row.tool.geometry})))];
+   const toolSignature=physicalTools.length===1?physicalTools[0]:null;
+   const rpmCommands=[...text.matchAll(/^M3\s+S(\d+(?:\.\d+)?)\s*$/gm)].map(match=>Number(match[1]));
    let sourceBounds=0;for(const match of text.matchAll(/^; Operation \d+ bounds mm: X ([-+\d.e]+)\.\.([-+\d.e]+) Y ([-+\d.e]+)\.\.([-+\d.e]+) Z ([-+\d.e]+)\.\.([-+\d.e]+)/gm)){
     const b=match.slice(1).map(Number);if(!b.every(Number.isFinite)||b[0]>b[1]||b[2]>b[3]||b[4]>b[5])throw Error('Invalid declared operation bounds.');bounds.push(b);sourceBounds++;
    }if(!sourceBounds)throw Error('Operation bounds are missing.');
@@ -47,7 +52,9 @@
     throw Error('Unsupported source command: '+line.slice(0,70));
    }
    if(!sourceMoves||lastZ===null||lastZ<Number(reference.plane)-1e-6)throw Error('Source does not finish retracted to its declared travel plane.');moves+=sourceMoves;
-   let entry=false;const body=[];if(spindlePost){body.push('RESPOND MSG="Stage '+(index+1)+'/'+sources.length+'. Router OFF before tool work; set tool Z if changed."','PAUSE_BASE');entry=true;pauses++;}
+   const previous=provenance[index-1],seamless=!!(spindlePost&&previous&&toolSignature&&previous.tool_signature===toolSignature);
+   if(seamless)parts[index-1]=parts[index-1].replace(/\nM5\s*$/,'');
+   let entry=seamless;const body=[];if(spindlePost&&!seamless){body.push('RESPOND MSG="Stage '+(index+1)+'/'+sources.length+'. Router OFF before tool work; set tool Z if changed."','PAUSE_BASE');entry=true;pauses++;}
    for(const raw of lines){const line=raw.trim();
     if(!line||line==='; CNC_PENDANT_OPTIMIZER: V1'||/^; (?:estimated printing time|CNC runtime estimate|CNC estimated motion seconds)/.test(line))continue;
     if(index>0&&line==='M220 S100')continue;
@@ -56,9 +63,9 @@
    }
    if(!entry)throw Error('Canonical tool-check message missing.');
    parts.push('; CNC_PROJECT_STAGE: '+(index+1)+'/'+sources.length+' '+clean(setup)+'\n; CNC_TOOL_BEGIN Stage '+(index+1)+' '+clean(tools[0])+'\n'+body.join('\n'));
-   provenance.push({stage:index+1,path:stage.path,sha256:hash,bytes:source.bytes.length,setup,tool:tools[0],operations:ops,moves:sourceMoves});
+   provenance.push({stage:index+1,path:stage.path,sha256:hash,bytes:source.bytes.length,setup,tool:tools[0],tool_signature:toolSignature,first_rpm:rpmCommands[0]??null,last_rpm:rpmCommands.at(-1)??null,seamless_from_previous:seamless,operations:ops,moves:sourceMoves});
   }
-  const header=['; CNC_ROLLUP_VERSION: 1','; CNC_PENDANT_OPTIMIZER: V1','; CNC_STOCK_TOP_WORK_Z_MM: '+reference.top,'; CNC_TRAVEL_OFFSET_MM: '+reference.offset,'; CNC_TRAVEL_CLEARANCE_MM: '+reference.clearance,'; CNC_PROJECT_NAME: '+clean(project.name),'; CNC_POSTING_MEMO: '+clean(project.memo||''),'; CNC_PROJECT_ID: '+clean(project.id),'; CNC_PROJECT_REVISION: '+clean(project.updated),'; CNC_ROLLUP_POLICY: source order and motion retained; stage entry pauses retained; one shared XY origin and stock-top Z reference required.',...provenance.map(p=>'; CNC_ROLLUP_SOURCE: '+p.stage+' SHA256='+p.sha256+' '+clean(p.path)),...bounds.map((b,i)=>'; Operation '+(i+1)+' bounds mm: X '+b[0]+'..'+b[1]+' Y '+b[2]+'..'+b[3]+' Z '+b[4]+'..'+b[5]),'; CNC estimated motion seconds = '+seconds,'; estimated printing time (normal mode) = '+Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m '+seconds%60+'s','; CNC runtime estimate: nominal source sum; excludes pauses, acceleration, unknown initial positioning and controller limits.'];
+  const header=['; CNC_ROLLUP_VERSION: 1','; CNC_PENDANT_OPTIMIZER: V1','; CNC_STOCK_TOP_WORK_Z_MM: '+reference.top,'; CNC_TRAVEL_OFFSET_MM: '+reference.offset,'; CNC_TRAVEL_CLEARANCE_MM: '+reference.clearance,'; CNC_PROJECT_NAME: '+clean(project.name),'; CNC_POSTING_MEMO: '+clean(project.memo||''),'; CNC_PROJECT_ID: '+clean(project.id),'; CNC_PROJECT_REVISION: '+clean(project.updated),'; CNC_ROLLUP_POLICY: source order and motion retained; adjacent v0.14 stages with identical physical tool identity continue without a redundant stop; one shared XY origin and stock-top Z reference required.',...provenance.map(p=>'; CNC_ROLLUP_SOURCE: '+p.stage+' SHA256='+p.sha256+' '+clean(p.path)),...bounds.map((b,i)=>'; Operation '+(i+1)+' bounds mm: X '+b[0]+'..'+b[1]+' Y '+b[2]+'..'+b[3]+' Z '+b[4]+'..'+b[5]),'; CNC estimated motion seconds = '+seconds,'; estimated printing time (normal mode) = '+Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m '+seconds%60+'s','; CNC runtime estimate: nominal source sum; excludes pauses, acceleration, unknown initial positioning and controller limits.'];
   const bytes=new TextEncoder().encode(header.join('\n')+'\n'+parts.join('\n')+'\n');if(bytes.length>64*1024*1024)throw Error('Combined file exceeds the 64 MiB limit.');
   return {bytes,sha256:sha256(bytes),sources:provenance,stage_count:sources.length,moves,pauses,operations,nominal_seconds:seconds};
  }
