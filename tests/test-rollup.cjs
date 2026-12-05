@@ -1,6 +1,6 @@
 const assert=require('assert/strict'),crypto=require('crypto');
 const {compile}=require('../src/cnc-pendant-rollup.js');const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
-const source=n=>new TextEncoder().encode(`; CNC_POST_VERSION: Mainsail-CNC-Pendant 0.12
+const source=(n,version='0.12')=>new TextEncoder().encode(`; CNC_POST_VERSION: Mainsail-CNC-Pendant ${version}
 ; Job: Part__Setup__T${n}__date
 ; CNC_FUSION_SETUP: Setup
 ; CNC_MACHINE_VENDOR: Vendor
@@ -39,4 +39,8 @@ const rpmOut=compile(rpmProject,[rpmSource],hash);assert.equal(rpmOut.stage_coun
 const conflictingText=rpmText.replace('; Tool 6: cutter; router 32081.6263240356 RPM','; Tool 6: ball; router 32081.6263240356 RPM');
 const conflicting={path:'conflicting.gcode',bytes:new TextEncoder().encode(conflictingText)},conflictingProject={...project,stages:[{path:conflicting.path,sha256:hash(conflicting.bytes)}]};
 assert.throws(()=>compile(conflictingProject,[conflicting],hash),/exactly one tool/);
-console.log('PASS rollup: source order, checksums, pauses, RPM-change tool identity, one optimizer header/completion, rejection of stale/unreviewed sources');
+const v14Bytes=new TextEncoder().encode(new TextDecoder().decode(source(6,'0.14')).replace('M220 S100\nM400\nRESPOND MSG="Tool: cutter. Check work zero."\nPAUSE_BASE','M220 S100\nM3 S15000\nM400').replace('RESPOND MSG="Job complete. Turn router OFF manually."\nM117 Job complete - router OFF','M5\nRESPOND MSG="Job complete. Spindle stop commanded."\nM117 Job complete - spindle stopped')),v14Source={path:'v14.gcode',bytes:v14Bytes},v14Project={...project,stages:[{path:v14Source.path,sha256:hash(v14Bytes)}]};
+const v14Out=compile(v14Project,[v14Source],hash),v14Text=new TextDecoder().decode(v14Out.bytes);assert.equal(v14Out.stage_count,1);assert.equal(v14Out.pauses,1);assert.match(v14Text,/Router OFF before tool work[\s\S]*PAUSE_BASE[\s\S]*M3 S15000/);assert.match(v14Text,/M5\nRESPOND MSG="Job complete\. Spindle stop commanded\."/);
+const futureBytes=source(6,'0.15'),futureSource={path:'future.gcode',bytes:futureBytes},futureProject={...project,stages:[{path:futureSource.path,sha256:hash(futureBytes)}]};
+assert.throws(()=>compile(futureProject,[futureSource],hash),/0\.12 through 0\.14/);
+console.log('PASS rollup: post 0.12-0.14 compatibility, future-version rejection, source order, checksums, pauses, RPM-change tool identity, one optimizer header/completion, rejection of stale/unreviewed sources');

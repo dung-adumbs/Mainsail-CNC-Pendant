@@ -1,7 +1,7 @@
-/* Strict rollup of reviewed Mainsail CNC post 0.12/0.13 sources. No execution. */
+/* Strict rollup of reviewed Mainsail CNC post 0.12 through 0.14 sources. No execution. */
 (() => {
  'use strict';
- const completion='RESPOND MSG="Job complete. Turn router OFF manually."';
+ const legacyCompletion='RESPOND MSG="Job complete. Turn router OFF manually."',spindleCompletion='RESPOND MSG="Job complete. Spindle stop commanded."';
  const clean=s=>String(s).replace(/[\r\n\x00-\x1f]/g,' ').slice(0,220);
  function compile(project,sources,sha256){
   if(!project.reviewed_order||!Array.isArray(project.stages)||!project.stages.length||project.stages.length>24)throw Error('Save and review a project with 1–24 stages first.');
@@ -16,7 +16,7 @@
    if(text.includes('; CNC_ROLLUP_VERSION:')||text.includes('; CNC_OPTIMIZED:'))throw Error('Use original one-tool posts, not prior rollups or optimized copies.');
    const values=key=>[...new Set([...text.matchAll(new RegExp('^; '+key+':\\s*(.*)$','gm'))].map(m=>m[1].trim()))];
    const one=key=>{const list=values(key);if(list.length!==1||!list[0]||/not (?:assigned|supplied)/i.test(list[0]))throw Error('Missing or inconsistent '+key+' in '+stage.path);return list[0];};
-   if(!['Mainsail-CNC-Pendant 0.12','Mainsail-CNC-Pendant 0.13'].includes(one('CNC_POST_VERSION')))throw Error('Rollup currently supports CNC Pendant posts 0.12 and 0.13 only.');
+   const postVersion=one('CNC_POST_VERSION');if(!['Mainsail-CNC-Pendant 0.12','Mainsail-CNC-Pendant 0.13','Mainsail-CNC-Pendant 0.14'].includes(postVersion))throw Error('Rollup currently supports CNC Pendant posts 0.12 through 0.14 only.');
    const job=one('Job'),document=job.split('__')[0];if(!job.includes('__'))throw Error('Source document identity is missing.');
    const setup=one('CNC_FUSION_SETUP'),machine=['CNC_MACHINE_VENDOR','CNC_MACHINE_MODEL','CNC_MACHINE_DESCRIPTION'].map(one).join(' | ');
    for(const [key,value] of Object.entries({document,machine,top:one('CNC_STOCK_TOP_WORK_Z_MM'),plane:one('CNC_TRAVEL_PLANE_WORK_Z_MM'),offset:one('CNC_TRAVEL_OFFSET_MM'),clearance:one('CNC_TRAVEL_CLEARANCE_MM')})){
@@ -33,24 +33,25 @@
    const time=text.match(/^; CNC estimated motion seconds = (\d+)/m);if(time)seconds+=Number(time[1]);
    const active=lines.map(line=>line.trim()).filter(line=>line&&!line.startsWith(';'));
    if(active[0]!=='G90'||active[1]!=='G21'||active[2]!=='M220 S100')throw Error('Unexpected source startup; repost with the canonical post.');
-   if(active.slice(-3).join('\n')!==['M400',completion,'M117 Job complete - router OFF'].join('\n'))throw Error('Unexpected source ending; preserve and review it separately.');
+   const spindlePost=postVersion==='Mainsail-CNC-Pendant 0.14',expectedEnding=spindlePost?['M400','M5',spindleCompletion,'M117 Job complete - spindle stopped']:['M400',legacyCompletion,'M117 Job complete - router OFF'];
+   if(active.slice(-expectedEnding.length).join('\n')!==expectedEnding.join('\n'))throw Error('Unexpected source ending; preserve and review it separately.');
    let gotPause=false,sourceMoves=0,lastZ=null;for(const line of active){
     if(line==='PAUSE_BASE'){gotPause=true;pauses++;continue;}
     if(/^G1\s/.test(line)){
-     if(!gotPause)throw Error('Motion before the source tool-check pause.');
+     if(!gotPause&&!spindlePost)throw Error('Motion before the source tool-check pause.');
      if(!/^G1(?:\s+[XYZF][-+]?(?:\d+(?:\.\d*)?|\.\d+))+\s*$/.test(line)||!/(?:^|\s)F(?:\d+(?:\.\d*)?|\.\d+)(?:\s|$)/.test(line))throw Error('Unsupported source move.');
      const words=[...line.matchAll(/([XYZF])([-+\d.]+)/g)],letters=words.map(m=>m[1]);if(new Set(letters).size!==letters.length||!words.some(m=>'XYZ'.includes(m[1]))||words.some(m=>!Number.isFinite(Number(m[2]))||m[1]==='F'&&Number(m[2])<=0))throw Error('Invalid source motion words.');
      const z=words.find(m=>m[1]==='Z');if(z)lastZ=Number(z[2]);sourceMoves++;continue;
     }
-    if(['G90','G21','M220 S100','M400','M117 Job complete - router OFF'].includes(line)||/^RESPOND MSG="[^"\r\n]*"$/.test(line)||/^G4 P\d+(?:\.\d+)?$/.test(line))continue;
+    if(['G90','G21','M220 S100','M400','M5','M117 Job complete - router OFF','M117 Job complete - spindle stopped'].includes(line)||/^M3 S(?:3000|[3-9]\d{3}|1\d{4}|20[0-6]\d{2}|20700)$/.test(line)||/^RESPOND MSG="[^"\r\n]*"$/.test(line)||/^G4 P\d+(?:\.\d+)?$/.test(line))continue;
     throw Error('Unsupported source command: '+line.slice(0,70));
    }
    if(!sourceMoves||lastZ===null||lastZ<Number(reference.plane)-1e-6)throw Error('Source does not finish retracted to its declared travel plane.');moves+=sourceMoves;
-   let entry=false;const body=[];
+   let entry=false;const body=[];if(spindlePost){body.push('RESPOND MSG="Stage '+(index+1)+'/'+sources.length+'. Router OFF before tool work; set tool Z if changed."','PAUSE_BASE');entry=true;pauses++;}
    for(const raw of lines){const line=raw.trim();
     if(!line||line==='; CNC_PENDANT_OPTIMIZER: V1'||/^; (?:estimated printing time|CNC runtime estimate|CNC estimated motion seconds)/.test(line))continue;
     if(index>0&&line==='M220 S100')continue;
-    if(index<sources.length-1&&(line===completion||line==='M117 Job complete - router OFF'))continue;
+    if(index<sources.length-1&&(line===legacyCompletion||line===spindleCompletion||line==='M117 Job complete - router OFF'||line==='M117 Job complete - spindle stopped'))continue;
     if(!entry&&/^RESPOND MSG="Tool:/.test(line)){body.push(line.replace('MSG="','MSG="Stage '+(index+1)+'/'+sources.length+'. Router OFF before tool work; set tool Z if changed. '));entry=true;}else body.push(raw);
    }
    if(!entry)throw Error('Canonical tool-check message missing.');

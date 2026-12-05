@@ -1,4 +1,4 @@
-const assert=require('node:assert/strict'),crypto=require('node:crypto');
+const assert=require('node:assert/strict'),crypto=require('node:crypto'),fs=require('node:fs');
 const {metadata,groups,sha256}=require('../src/cnc-pendant-projects.js');
 for(const size of [0,1,3,55,56,63,64,65,128,9999,1048576]){const bytes=crypto.randomBytes(size);assert.equal(sha256(bytes),crypto.createHash('sha256').update(bytes).digest('hex'));}
 const file={path:'Inbox/a.gcode',size:100,modified:1};
@@ -13,4 +13,9 @@ const rpmChanges=metadata(['Tool 6: 3.175 1UC L14; diameter 3.175 mm; router 160
 assert.deepEqual(rpmChanges.tools,['T6 · 3.175 1UC L14; diameter 3.175 mm']);
 const conflictingGeometry=metadata(['Tool 6: Flat; diameter 3.175 mm; router 16000 RPM','Tool 6: Ball; diameter 3.175 mm; router 16000 RPM'],file);
 assert.equal(conflictingGeometry.tools.length,2);
-console.log('Passed metadata grouping, RPM-change tool identity, unknown isolation, date separation, mixed-tool detection, and SHA-256 against Node crypto.');
+const projectSource=fs.readFileSync(require.resolve('../src/cnc-pendant-projects.js'),'utf8');
+assert(projectSource.includes("el('button','Use machine maximums')"));
+assert(projectSource.includes('input.max=velocity.fromMinute(120000)'));
+assert(projectSource.includes("Number(tool.max_velocity??config.max_velocity)*60"));
+assert(projectSource.includes("Number(config.max_z_velocity??tool.max_velocity??config.max_velocity)*60"));
+console.log('Passed metadata grouping, RPM-change tool identity, machine-maximum rapid selection, unknown isolation, date separation, mixed-tool detection, and SHA-256 against Node crypto.');
