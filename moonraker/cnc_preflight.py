@@ -291,12 +291,18 @@ class CNCPreflight:
             if getattr(self,'operation',{}).get('state')=='returning':raise self.server.error('Resume return is already in progress. Do not send another Resume.',409)
             if request.get_str('stage_id')!=self.job.get('id'):raise self.server.error('The staged file changed. Review the new selection.',409)
             run_percent=None
+            reviewed_rpm=None
             if resume:
                 value=request.get_str('run_percent',None)
                 if value is not None:
                     try:run_percent=float(value)
                     except (ValueError,TypeError):raise self.server.error('Choose a valid Resume run speed.',400)
                     if not math.isfinite(run_percent) or not 1<=run_percent<=300:raise self.server.error('Resume run speed must be between1and300%.',400)
+                value=request.get_str('fusion_rpm',None)
+                if value is not None:
+                    try:reviewed_rpm=float(value)
+                    except (ValueError,TypeError):raise self.server.error('Fusion spindle RPM is invalid. Review the tool operation again.',400)
+                    if not math.isfinite(reviewed_rpm) or not 3000<=reviewed_rpm<=60000:raise self.server.error('Fusion spindle RPM must be between 3,000 and 60,000.',400)
             generation=self.generation;s=await self._snapshot(True);result=await self._check(s,resume,True)
             if not result.get('approved'):raise self.server.error(result.get('reason','Verification failed')+' '+ '; '.join(v['message'] for v in result.get('violations',[])+result.get('return_violations',[])),409)
             # Re-read after hashing/analysis to catch any concurrent origin/jog change.
@@ -312,7 +318,12 @@ class CNCPreflight:
             if hashlib.sha256(json.dumps(blocks,sort_keys=True).encode()).hexdigest()!=result.get('keepout_sha256'):raise self.server.error('Keep-out settings changed during verification. Verify again.',409)
             gm=fresh['gcode_move'];offset=[a-b for a,b in zip(gm['position'][:3],gm['gcode_position'][:3])]
             if resume:
-                rpm=float(fresh.get('gcode_macro M3',{}).get('last_rpm',0.0))
+                # The opening tool-verification pause intentionally occurs before
+                # the file's first M3, so the controller cannot have a saved RPM
+                # yet.  The Pendant sends the Fusion RPM displayed and explicitly
+                # acknowledged in the bound review dialog.  Later pauses may fall
+                # back to the controller's last commanded RPM.
+                rpm=reviewed_rpm if reviewed_rpm is not None else float(fresh.get('gcode_macro M3',{}).get('last_rpm',0.0))
                 if rpm < 3000:raise self.server.error('Resume blocked: no saved spindle RPM. Job remains paused.',409)
                 try:await self.server.lookup_component('cnc_spindle').prepare_job_resume(rpm)
                 except Exception as error:raise self.server.error('Spindle restart failed: '+str(error),409)

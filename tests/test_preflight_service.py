@@ -60,6 +60,20 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
   for value in ['nan','0','301','oops']:
    with self.assertRaises(ValueError):await self.c._resume(Request(stage_id='stage',run_percent=value))
   self.c.api.run_gcode.assert_not_called()
+ async def test_opening_tool_pause_uses_reviewed_fusion_rpm_before_first_m3(self):
+  self.paused();self.s['gcode_macro M3']['last_rpm']=0
+  await self.c._resume(Request(stage_id='stage',fusion_rpm='15000'));await self.c.operation_task
+  self.spindle.prepare_job_resume.assert_awaited_once_with(15000.0)
+  self.assertEqual(self.c.operation['state'],'complete')
+ async def test_opening_tool_pause_without_reviewed_rpm_stays_paused(self):
+  self.paused();self.s['gcode_macro M3']['last_rpm']=0
+  with self.assertRaisesRegex(ValueError,'no saved spindle RPM'):await self.c._resume(Request(stage_id='stage'))
+  self.spindle.prepare_job_resume.assert_not_awaited();self.c.api.run_gcode.assert_not_called()
+ async def test_invalid_reviewed_fusion_rpm_sends_no_commands(self):
+  self.paused()
+  for value in ['nan','0','2999','60001','oops']:
+   with self.assertRaises(ValueError):await self.c._resume(Request(stage_id='stage',fusion_rpm=value))
+  self.spindle.prepare_job_resume.assert_not_awaited();self.c.api.run_gcode.assert_not_called()
  async def test_stale_selection_never_runs(self):
   with self.assertRaises(ValueError):await self.c._start(Request(stage_id='wrong'))
   self.c.api.run_gcode.assert_not_called()
