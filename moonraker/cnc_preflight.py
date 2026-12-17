@@ -360,11 +360,19 @@ class CNCPreflight:
             await self._execute_commands(script)
             self.operation.update(state='complete',message='Resume return complete.')
         except Exception as error:
+            resumed = False
             try:
                 actual=await self._snapshot()
                 if not actual.get('pause_resume',{}).get('is_paused') and actual.get('print_stats',{}).get('state')=='printing':
-                    self.operation.update(state='complete',message='Controller confirms the job is running.');return
+                    resumed = True
             except Exception:pass
+            if resumed:
+                self.operation.update(state='complete',message='Controller confirms the job is running.');return
+            try:
+                await self.server.lookup_component('cnc_spindle').force_job_stop(
+                    'Spindle stopped because Resume failed before the job continued.')
+            except Exception:
+                logging.exception('Resume failed and the spindle stop fallback also failed')
             self.operation.update(state='failed',message=str(error))
     async def _start(self,request):return await self._approve_and_run(request,False)
     async def _resume(self,request):return await self._approve_and_run(request,True)

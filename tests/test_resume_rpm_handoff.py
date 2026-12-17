@@ -7,6 +7,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 
 class ResumeRpmHandoffTests(unittest.TestCase):
+ def test_cancel_always_calls_spindle_stop_macro(self):
+  cfg=configparser.RawConfigParser();cfg.read(ROOT/'examples'/'lowrider-v4'/'cnc_macros.cfg')
+  self.assertEqual(cfg.get('gcode_macro _CLIENT_VARIABLE','variable_user_cancel_macro').strip('"'), 'M5')
  def test_ordered_resume_prefers_saved_rpm_then_verified_gate_rpm(self):
   cfg=configparser.RawConfigParser();cfg.read(ROOT/'examples'/'lowrider-v4'/'cnc_macros.cfg')
   body=cfg.get('gcode_macro CNC_RESUME_ORDERED','gcode')

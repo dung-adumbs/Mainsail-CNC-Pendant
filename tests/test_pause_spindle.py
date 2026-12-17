@@ -5,6 +5,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 sys.modules.setdefault("termios", types.SimpleNamespace())
 package = types.ModuleType("moonraker.components")
@@ -126,6 +127,31 @@ class PauseSpindleTest(unittest.TestCase):
         result = asyncio.run(adapter._pause_spindle(object()))
         self.assertEqual(result["state"], "stopped")
         self.assertTrue(result["restart_required"])
+
+    def test_force_job_stop_clears_target_and_commands_stop_pulse(self):
+        adapter = self.endpoint_adapter("paused")
+        adapter.controller.start_rpm(15000)
+        asyncio.run(adapter.force_job_stop("resume failed"))
+        self.assertEqual(adapter.controller.pwm.pulse_us, 1000)
+        self.assertEqual(adapter.controller.target_rpm, 0)
+        self.assertFalse(adapter.controller.restart_required)
+
+    def test_cancelled_job_state_forces_stop_even_without_cancel_macro(self):
+        adapter = object.__new__(module.CNCSpindle)
+        adapter.controller = self.controller()
+        adapter.controller.start_rpm(15000)
+        adapter.lock = asyncio.Lock()
+        adapter._publish_wait_status = lambda: None
+        adapter.klippy_apis = types.SimpleNamespace(query_objects=AsyncMock(return_value={
+            "print_stats": {"filename": "job.gcode", "state": "cancelled"},
+            "virtual_sdcard": {"file_position": 123, "file_size": 456},
+            "gcode_move": {"speed_factor": 1.0},
+            "save_variables": {"variables": {"cnc_run_speed": 100.0}},
+            "gcode_macro CNC_SPINDLE_FEED_MODE": {"cutting": 0},
+        }))
+        asyncio.run(adapter._refresh_klippy_context())
+        self.assertEqual(adapter.controller.pwm.pulse_us, 1000)
+        self.assertEqual(adapter.controller.target_rpm, 0)
 
 
 if __name__ == "__main__":

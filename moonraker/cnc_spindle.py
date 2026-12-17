@@ -656,6 +656,16 @@ class CNCSpindle:
             "effective_feed_percent": float(status.get("gcode_move", {}).get("speed_factor", 1.0)) * 100.0,
             "feed_mode": "cut" if status.get("gcode_macro CNC_SPINDLE_FEED_MODE", {}).get("cutting", 0) else "travel",
         }
+        # CANCEL_PRINT normally reaches M5 through the client macro, but the Pi
+        # is the spindle authority and must also fail safe if that G-code path
+        # is interrupted.  Never preserve a restart target after a terminal job
+        # state: cancelled/error/complete means output must be the stop pulse.
+        terminal = self.klippy_context["job_state"] in ("cancelled", "error", "complete")
+        if terminal and (self.controller.target_rpm > 0 or self.controller.direct_pwm_us is not None):
+            async with self.lock:
+                self.controller.force_stop(
+                    f"Spindle stopped because job state is {self.klippy_context['job_state']}.")
+                self._publish_wait_status()
 
     async def _apply_spindle_feed(self) -> None:
         spindle = self.controller.status()["cut_feed_percent"]
@@ -838,6 +848,12 @@ class CNCSpindle:
             self.controller.force_stop("Spindle stopped by G-code M5.")
             self._publish_wait_status()
 
+    async def force_job_stop(self, message: str) -> None:
+        """Force the stop pulse without preserving a resumable spindle target."""
+        async with self.lock:
+            self.controller.force_stop(message)
+            self._publish_wait_status()
+
     async def prepare_job_resume(self, target_rpm: float) -> dict:
         """Restart and verify the paused job spindle before any Resume motion."""
         async with self.lock:
@@ -875,6 +891,8 @@ class CNCSpindle:
                     return {"ready": True, "mode": "maximum_pwm", "actual_rpm": actual}
             else:
                 saturated_since = None
+        await self.force_job_stop(
+            f"Spindle stopped because {target_rpm:.0f} RPM was not ready before timeout.")
         raise RuntimeError(f"Spindle did not become ready at {target_rpm:.0f} RPM; job remains paused.")
 
     async def close(self) -> None:
