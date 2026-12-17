@@ -329,7 +329,13 @@ class CNCPreflight:
             for i,axis in enumerate('xyz'):
                 commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=offset_{axis} VALUE={offset[i]:.9f}')
                 commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=machine_{axis} VALUE={gm["position"][i]:.9f}')
-            commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=expires VALUE={fresh["toolhead"]["estimated_print_time"]+5:.6f}')
+            # This lease begins only after the endpoint has re-hashed the file,
+            # rechecked position/zeros/keep-outs and prepared the spindle.  Five
+            # seconds proved too short for Moonraker-to-Klipper queue latency on
+            # the Pi, so a valid approval could expire before RESUME evaluated
+            # its first guard.  It remains single-use and bound to the exact
+            # paused state; the extra time does not bypass any safety check.
+            commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=expires VALUE={fresh["toolhead"]["estimated_print_time"]+30:.6f}')
             if resume:
                 commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_rpm VALUE={rpm:.6f}')
                 if run_percent is not None:commands.append(f'SET_GCODE_VARIABLE MACRO=PAUSE_BASE VARIABLE=factor VALUE={run_percent/100:.9f}')

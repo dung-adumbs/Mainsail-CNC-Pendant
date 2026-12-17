@@ -66,6 +66,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
   await self.c._resume(Request(stage_id='stage'));await self.c.operation_task
   self.spindle.prepare_job_resume.assert_awaited_once_with(15000.0)
   script=self.c.api.run_gcode.call_args_list[0].args[0];self.assertIn('VARIABLE=resume_rpm VALUE=15000.000000',script)
+  self.assertIn('VARIABLE=expires VALUE=130.000000',script)
   self.assertEqual(self.c.operation['state'],'complete')
  async def test_ordinary_pause_uses_saved_rpm(self):
   self.paused();self.s['gcode_macro M3']['last_rpm']=12000
