@@ -347,7 +347,7 @@ class CNCPreflight:
     async def _execute_commands(self,script):
         try:await self.api.run_gcode(script)
         finally:
-                try:await self.api.run_gcode('SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=start_approved VALUE=0\nSET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_approved VALUE=0\nSET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_rpm VALUE=0.0')
+            try:await self.api.run_gcode('SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=start_approved VALUE=0\nSET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_approved VALUE=0\nSET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_rpm VALUE=0.0')
             except Exception:logging.exception('CNC preflight approval cleanup unavailable; guards remain single-use and expire')
     async def _execute_resume(self,script):
         try:
