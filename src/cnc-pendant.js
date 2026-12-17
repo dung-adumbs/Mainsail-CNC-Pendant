@@ -155,7 +155,7 @@
     text('#pendant-job-remaining',state.progress>.02&&state.seconds>0?'Est. remaining: '+duration(state.seconds*(1-state.progress)/state.progress):'Remaining time: estimating…');
     const original=$('#lowrider-pause-resume'),pause=$('#pendant-running-pause');pause.disabled=returning||state.mode!=='running'||!!original?.disabled;
     const abort=$('[data-lowrider-job-action="abort"]');$('#pendant-abort-job').disabled=!['running','paused'].includes(state.mode)||!abort||abort.disabled;
-    text('#pendant-paused-note',spindleGate?'Automatic spindle gate — '+Math.round(Number(spindle.actual_rpm)||0)+' → '+Math.round(Number(spindle.target_rpm)||0)+' RPM. G-code resumes automatically after telemetry remains within ±100 RPM for 0.5 s.':'JOB PAUSED — inspect or change the tool; set tool Z if changed. Dry run: spindle OFF.');
+    text('#pendant-paused-note',spindleGate?'Automatic spindle gate — '+Math.round(Number(spindle.actual_rpm)||0)+' → '+Math.round(Number(spindle.target_rpm)||0)+' RPM. G-code resumes automatically after telemetry remains within ±100 RPM for 0.5 s.':'JOB PAUSED — inspect or change the tool; set tool Z if changed. Verify spindle mode before proceeding.');
   }
   function arrangePendant(){
     if($('#pendant-jog-zone'))return;

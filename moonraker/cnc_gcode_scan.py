@@ -68,6 +68,15 @@ class Model:
         self.offsets.append(offset);self.coords.extend(position);self.masks.append(mask);self.section_ids.append(section)
     def issue(self,line,message):
         if len(self.issues)<50 and not any(x['message']==message for x in self.issues):self.issues.append({'line':line,'message':message})
+    def planned_pause_rpm(self,position):
+        """Return the programmed RPM only at an actual file PAUSE_BASE boundary."""
+        if not isinstance(position,(int,float)) or not math.isfinite(position):return None
+        for section in self.sections:
+            pause=section.get('pause_start')
+            if section.get('tool_marker') and pause is not None and pause<=position<=section['start']:
+                rpm=section.get('first_rpm')
+                return float(rpm) if isinstance(rpm,(int,float)) and 3000<=rpm<=20700 else None
+        return None
     def remaining_bounds(self,initial_work,position=0,tool_section=True,anchor_work=None):
         # A loop still has future moves before the current file pointer.
         for loop in self.loops:
@@ -119,7 +128,7 @@ def fingerprints(path):
 
 def scan_file(path,progress=None):
     path=Path(path);stat=path.stat();start=time.perf_counter();model=Model(path.name,size=stat.st_size,modified_ns=stat.st_mtime_ns);model.metadata=metadata_from_header(path)
-    model.sections=[{'id':0,'label':'Program entry / tool 1','start':0,'end':stat.st_size,'tool_marker':False}]
+    model.sections=[{'id':0,'label':'Program entry / tool 1','start':0,'end':stat.st_size,'tool_marker':False,'pause_start':None,'first_rpm':None}]
     full=hashlib.sha256();body=hashlib.sha256();inside=False;offset=0;pos=[0.,0.,0.];mask=7;factor=1.;absolute=True;mode_known=False;plane=17;section=0;label='Tool section';loop_stack=[]
     with path.open('rb') as source:
         for raw in source:
@@ -154,7 +163,7 @@ def scan_file(path,progress=None):
             if first=='PAUSE_BASE':
                 if line.upper()!='PAUSE_BASE':model.issue(model.lines,'Parameters on PAUSE_BASE are unsupported')
                 if loop_stack:model.issue(model.lines,'Pause/tool change inside a loop is unsupported')
-                model.sections[section]['end']=at;section+=1;model.sections.append({'id':section,'label':label,'start':offset,'end':stat.st_size,'tool_marker':True});continue
+                model.sections[section]['end']=at;section+=1;model.sections.append({'id':section,'label':label,'start':offset,'end':stat.st_size,'tool_marker':True,'pause_start':at,'first_rpm':None});continue
             if first=='SDCARD_LOOP_BEGIN':
                 count=re.fullmatch(r'SDCARD_LOOP_BEGIN\s+COUNT=(\d+)',line,re.I)
                 if not count or mask or not absolute:model.issue(model.lines,'Loop needs fixed absolute XYZ entry and COUNT');continue
@@ -179,7 +188,9 @@ def scan_file(path,progress=None):
                 if number in [3,5,220,400]:
                     allowed={'S'} if number in [3,220] else set()
                     if set(params)-allowed:model.issue(model.lines,'Unsupported M parameter')
-                    if number==3 and ('S' not in params or params['S']<3000 or params['S']>20700):model.issue(model.lines,'M3 shaft RPM must be 3000..20700')
+                    if number==3:
+                        if 'S' not in params or params['S']<3000 or params['S']>20700:model.issue(model.lines,'M3 shaft RPM must be 3000..20700')
+                        elif model.sections[section]['first_rpm'] is None:model.sections[section]['first_rpm']=params['S']
                     if number==220 and ('S' not in params or params['S']<=0):model.issue(model.lines,'Invalid M220 speed')
                 else:model.issue(model.lines,'Unsupported M'+str(number))
                 continue

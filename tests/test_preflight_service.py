@@ -14,7 +14,7 @@ class Request:
  def get_str(self,key,default=None):return self.kw.get(key,default)
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
  async def asyncSetUp(self):
-  self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);root=Path(self.temp.name);p=root/'test.gcode';p.write_text('G90\nG1 X10 Y20 Z5\nPAUSE_BASE\nG1 Z-2\nG1 X30\n')
+  self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);root=Path(self.temp.name);p=root/'test.gcode';p.write_text('G90\nG1 X10 Y20 Z5\nPAUSE_BASE\nM3 S15000\nG1 Z-2\nG1 X30\n')
   self.c=c=service.CNCPreflight.__new__(service.CNCPreflight);c.root=root;c.directory=root/'cache';c.directory.mkdir();c.model=scan.scan_file(p);c.job={'id':'stage','filename':p.name};c.generation=1;c.action_lock=asyncio.Lock();c.scan_lock=asyncio.Lock();c.bounds_cache={};c.initial_machine=[0,0,10];self.spindle=types.SimpleNamespace(prepare_job_resume=AsyncMock(return_value={'ready':True}));self.database=types.SimpleNamespace(get_item=AsyncMock(return_value=[]));c.server=types.SimpleNamespace(lookup_component=lambda name:self.spindle if name=='cnc_spindle' else self.database,error=lambda message,*args:ValueError(message));c.profile_path=root/'profile.json';c.profile_path.write_text(json.dumps({'macro_sha256':{'gcode_macro TEST':hashlib.sha256(b'ok').hexdigest()}}))
   self.s={'webhooks':{'state':'ready'},'toolhead':{'homed_axes':'xyz','print_time':10,'estimated_print_time':100,'axis_minimum':[0]*3,'axis_maximum':[100]*3},'gcode_move':{'position':[0,0,10],'gcode_position':[0,0,10]},'print_stats':{'state':'standby','filename':'test.gcode'},'pause_resume':{'is_paused':False},'virtual_sdcard':{'is_active':False},'configfile':{'config':{'gcode_macro TEST':{'gcode':'ok'}}},'gcode_macro M3':{'last_rpm':12000},'gcode_macro _CLIENT_VARIABLE':{'user_resume_macro':'CNC_RESUME_ORDERED'}}
   c._snapshot=AsyncMock(side_effect=lambda *args,**kw:copy.deepcopy(self.s));c.api=types.SimpleNamespace(run_gcode=AsyncMock())
@@ -43,8 +43,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
  async def test_keepout_read_failure_blocks(self):
   self.c.server.lookup_component=lambda name:types.SimpleNamespace(get_item=AsyncMock(side_effect=ValueError('unavailable')))
   result=await self.c._check(self.s);self.assertFalse(result['approved']);self.assertIn('keep-out',result['reason'])
- def paused(self,zoffset=10):
+ def paused(self,zoffset=10,planned=False):
   self.s['pause_resume']['is_paused']=True;self.s['print_stats']['state']='paused';self.s['gcode_move']={'position':[10,20,20],'gcode_position':[10,20,20-zoffset]};self.s['gcode_macro PAUSE_BASE']={'valid':True,'machine_x':10,'machine_y':20,'work_z':5,'origin_x':0,'origin_y':0,'file_position':self.c.model.sections[1]['start']}
+  if not planned:self.s['gcode_macro PAUSE_BASE']['file_position']=self.c.model.sections[1]['start']+1
  async def test_start_success_is_bound_and_single_script(self):
   self.assertTrue((await self.c._check(self.s))['approved']);await self.c._start(Request(stage_id='stage'));script=self.c.api.run_gcode.call_args_list[0].args[0];self.assertIn('SDCARD_PRINT_FILE FILENAME="test.gcode"',script);self.assertIn('VARIABLE=machine_z VALUE=10.',script);self.assertEqual(self.c.api.run_gcode.call_count,2)
  async def test_start_ignores_removed_generic_run_speed(self):
@@ -60,19 +61,19 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
   for value in ['nan','0','301','oops']:
    with self.assertRaises(ValueError):await self.c._resume(Request(stage_id='stage',run_percent=value))
   self.c.api.run_gcode.assert_not_called()
- async def test_opening_tool_pause_uses_reviewed_fusion_rpm_before_first_m3(self):
-  self.paused();self.s['gcode_macro M3']['last_rpm']=0
-  await self.c._resume(Request(stage_id='stage',fusion_rpm='15000'));await self.c.operation_task
+ async def test_opening_tool_pause_uses_scanned_rpm_before_first_m3(self):
+  self.paused(planned=True);self.s['gcode_macro M3']['last_rpm']=0
+  await self.c._resume(Request(stage_id='stage'));await self.c.operation_task
   self.spindle.prepare_job_resume.assert_awaited_once_with(15000.0)
+  script=self.c.api.run_gcode.call_args_list[0].args[0];self.assertIn('VARIABLE=resume_rpm VALUE=15000.000000',script)
   self.assertEqual(self.c.operation['state'],'complete')
- async def test_opening_tool_pause_without_reviewed_rpm_stays_paused(self):
+ async def test_ordinary_pause_uses_saved_rpm(self):
+  self.paused();self.s['gcode_macro M3']['last_rpm']=12000
+  await self.c._resume(Request(stage_id='stage'));await self.c.operation_task
+  self.spindle.prepare_job_resume.assert_awaited_once_with(12000.0)
+ async def test_missing_rpm_away_from_planned_pause_stays_paused(self):
   self.paused();self.s['gcode_macro M3']['last_rpm']=0
-  with self.assertRaisesRegex(ValueError,'no saved spindle RPM'):await self.c._resume(Request(stage_id='stage'))
-  self.spindle.prepare_job_resume.assert_not_awaited();self.c.api.run_gcode.assert_not_called()
- async def test_invalid_reviewed_fusion_rpm_sends_no_commands(self):
-  self.paused()
-  for value in ['nan','0','2999','60001','oops']:
-   with self.assertRaises(ValueError):await self.c._resume(Request(stage_id='stage',fusion_rpm=value))
+  with self.assertRaisesRegex(ValueError,'no verified spindle RPM'):await self.c._resume(Request(stage_id='stage'))
   self.spindle.prepare_job_resume.assert_not_awaited();self.c.api.run_gcode.assert_not_called()
  async def test_stale_selection_never_runs(self):
   with self.assertRaises(ValueError):await self.c._start(Request(stage_id='wrong'))

@@ -46,6 +46,14 @@ class ScanTests(unittest.TestCase):
   self.assertFalse(m.issues)
   for text in ['M3','M3 S2999','M3 S20701','M3 S12000 P1','M5 S0','M4 S12000']:
    self.assertTrue(self.scan(text+'\n').issues,text)
+ def test_planned_pause_rpm_is_bound_to_exact_pause_boundary(self):
+  text='G90\nPAUSE_BASE\nM3 S15000\nG1 X1\nM5\nPAUSE_BASE\nM3 S16000\nG1 X2\n'
+  m=self.scan(text);self.assertFalse(m.issues)
+  first=m.sections[1]['pause_start'];first_after=m.sections[1]['start']
+  second=m.sections[2]['pause_start'];second_after=m.sections[2]['start']
+  self.assertEqual(m.planned_pause_rpm(first),15000);self.assertEqual(m.planned_pause_rpm(first_after),15000)
+  self.assertEqual(m.planned_pause_rpm(second),16000);self.assertEqual(m.planned_pause_rpm(second_after),16000)
+  self.assertIsNone(m.planned_pause_rpm(m.sections[1]['start']+1))
  def test_hash_and_sidecar_fingerprint(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)/'f.gcode';body=b'G90\nG1 X1\n';p.write_bytes(body);m=scan_file(p);self.assertEqual(m.sha256,hashlib.sha256(body).hexdigest());p.write_bytes(body+b'; changed\n');self.assertNotEqual(fingerprints(p)[0],m.sha256)
