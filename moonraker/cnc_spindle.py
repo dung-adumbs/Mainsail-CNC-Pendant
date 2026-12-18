@@ -589,31 +589,57 @@ class CNCSpindle:
             self.controller.fault = "initialization_failed"
             self.controller.message = f"Spindle controller unavailable: {error}"
 
+    def _background(self, name: str, coroutine) -> None:
+        """Run one Klipper interaction per name without blocking the control loop.
+
+        A G-code request waits for Klipper's G-code queue. While Klipper is inside
+        the spindle-at-speed barrier (CNC_SPINDLE_SET) that queue is busy, so an
+        awaited request froze this loop: PWM stopped ramping and the wait status
+        went stale, so the barrier could never see the spindle reach speed.
+        """
+        tasks = self.__dict__.setdefault("_klippy_tasks", {})
+        running = tasks.get(name)
+        if running is not None and not running.done():
+            coroutine.close()
+            return
+        task = asyncio.ensure_future(coroutine)
+        tasks[name] = task
+        def done(finished: asyncio.Task) -> None:
+            if not finished.cancelled() and finished.exception() is not None:
+                self.controller.warning = f"Klipper request '{name}' failed: {finished.exception()}"
+        task.add_done_callback(done)
+
+    async def _request_pause(self, reason: str) -> None:
+        try:
+            await self.klippy_apis.run_gcode("PAUSE")
+            self.controller.message = f"Machine pause requested: {reason}. Spindle output maintained."
+        except Exception as pause_error:
+            self.controller.warning = f"Unable to request PAUSE: {pause_error}. Spindle output maintained."
+
+    async def _control_step(self) -> None:
+        pause_reason = self.controller.tick()
+        if self.controller.fault == "runtime_error":
+            self.controller.fault = None
+        now = time.monotonic()
+        if now >= self.next_context_at:
+            self._background("context", self._refresh_klippy_context())
+            self.next_context_at = now + 1.0
+        if now >= self.next_feed_at:
+            self._background("feed", self._apply_spindle_feed())
+            self.next_feed_at = now + self.settings.feed_update_interval_s
+        if now >= self.next_log_at:
+            self._log_telemetry()
+            self.next_log_at = now + self.settings.telemetry_log_interval_s
+        self._publish_wait_status()
+        if pause_reason and not self.controller.pause_sent:
+            self.controller.pause_sent = True
+            self._background("pause", self._request_pause(pause_reason))
+
     async def _control_loop(self) -> None:
         while True:
             await asyncio.sleep(self.settings.control_interval_s)
             try:
-                pause_reason = self.controller.tick()
-                if self.controller.fault == "runtime_error":
-                    self.controller.fault = None
-                now = time.monotonic()
-                if now >= self.next_context_at:
-                    await self._refresh_klippy_context()
-                    self.next_context_at = now + 1.0
-                if now >= self.next_feed_at:
-                    await self._apply_spindle_feed()
-                    self.next_feed_at = now + self.settings.feed_update_interval_s
-                if now >= self.next_log_at:
-                    self._log_telemetry()
-                    self.next_log_at = now + self.settings.telemetry_log_interval_s
-                self._publish_wait_status()
-                if pause_reason and not self.controller.pause_sent:
-                    self.controller.pause_sent = True
-                    try:
-                        await self.klippy_apis.run_gcode("PAUSE")
-                        self.controller.message = f"Machine pause requested: {pause_reason}. Spindle output maintained."
-                    except Exception as pause_error:
-                        self.controller.warning = f"Unable to request PAUSE: {pause_error}. Spindle output maintained."
+                await self._control_step()
             except asyncio.CancelledError:
                 raise
             except Exception as error:

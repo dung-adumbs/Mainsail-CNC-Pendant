@@ -153,6 +153,29 @@ class PauseSpindleTest(unittest.TestCase):
         self.assertEqual(adapter.controller.pwm.pulse_us, 1000)
         self.assertEqual(adapter.controller.target_rpm, 0)
 
+    def test_blocked_klipper_gcode_never_freezes_control_loop(self):
+        # Klipper's G-code queue is busy while CNC_SPINDLE_SET waits for RPM. The
+        # control loop must keep ticking PWM and publishing status meanwhile.
+        async def scenario():
+            adapter = object.__new__(module.CNCSpindle)
+            adapter.controller = self.controller(); adapter.controller.start_rpm(16000)
+            adapter.settings = types.SimpleNamespace(feed_update_interval_s=0.0, telemetry_log_interval_s=1e9)
+            adapter.next_context_at = adapter.next_feed_at = adapter.next_log_at = 0.0
+            adapter.last_feed_percent = 100.0
+            adapter.klippy_context = {"manual_feed_percent": 100.0, "effective_feed_percent": 100.0, "feed_mode": "cut", "job_state": "printing"}
+            adapter._log_telemetry = lambda: None
+            published = []
+            adapter._publish_wait_status = lambda: published.append(1)
+            never = asyncio.Event()
+            async def blocked(*_a, **_k): await never.wait()
+            adapter.klippy_apis = types.SimpleNamespace(run_gcode=blocked, query_objects=blocked)
+            for _ in range(5):
+                await asyncio.wait_for(adapter._control_step(), 0.5)
+            self.assertEqual(len(published), 5)
+            self.assertEqual(len([t for t in adapter._klippy_tasks.values() if not t.done()]), 2, "one pending request per kind, not a pile-up")
+            for t in adapter._klippy_tasks.values(): t.cancel()
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

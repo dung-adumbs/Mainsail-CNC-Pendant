@@ -76,6 +76,9 @@ class CNCSpindleWait:
             else:
                 saturated_since = None
             if now - started >= self.timeout_seconds:
+                if self.printer.lookup_object("pause_resume").is_paused:
+                    # Called from Resume: refuse, so the return move and RESUME never run.
+                    raise gcmd.error("Spindle did not reach %.0f RPM; Resume stopped and the job stays paused." % (target,))
                 gcmd.respond_info("Spindle did not lock at %.0f RPM; job paused without advancing" % (target,))
                 self.gcode.run_script_from_command("PAUSE_BASE")
                 return

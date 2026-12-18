@@ -56,5 +56,39 @@ class SpindleWaitPathTest(unittest.TestCase):
         self.assertEqual(bridge.status_path, "/custom/status.json")
 
 
+class SpindleWaitTimeoutTest(unittest.TestCase):
+    def run_timeout(self, paused):
+        import types
+        scripts = []
+        class Err(Exception): pass
+        class Reactor:
+            t = 0.0
+            def monotonic(self): return self.t
+            def pause(self, until): self.t = until + 1.0
+        reactor = Reactor()
+        printer = FakePrinter()
+        printer.get_reactor = lambda: reactor
+        objects = {"gcode": types.SimpleNamespace(register_command=lambda *a, **k: None, run_script_from_command=scripts.append),
+                   "toolhead": types.SimpleNamespace(wait_moves=lambda: None),
+                   "webhooks": types.SimpleNamespace(call_remote_method=lambda *a, **k: None),
+                   "pause_resume": types.SimpleNamespace(is_paused=paused)}
+        printer.lookup_object = objects.__getitem__
+        config = FakeConfig("/nonexistent/status.json"); config.printer = printer
+        bridge = MODULE.CNCSpindleWait(config)
+        gcmd = types.SimpleNamespace(get_float=lambda *a, **k: 16000.0, respond_info=lambda m: None, respond_raw=lambda m: None, error=Err)
+        return bridge, gcmd, scripts, Err
+
+    def test_timeout_while_printing_pauses(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(False)
+        bridge.cmd_set(gcmd)
+        self.assertEqual(scripts, ["PAUSE_BASE"])
+
+    def test_timeout_during_resume_refuses(self):
+        bridge, gcmd, scripts, Err = self.run_timeout(True)
+        with self.assertRaises(Err):
+            bridge.cmd_set(gcmd)
+        self.assertEqual(scripts, [])
+
+
 if __name__ == "__main__":
     unittest.main()
