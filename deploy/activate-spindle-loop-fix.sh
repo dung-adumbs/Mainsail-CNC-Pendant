@@ -1,10 +1,12 @@
 #!/bin/sh
 # Hotfix after the 18 Dec 2026 air test:
 #  * cnc_spindle.py: the control loop no longer waits on Klipper G-code (feed scale / PAUSE).
-#    While Klipper sat in the spindle barrier, that wait froze PWM ramping and the status file,
+#    While Klipper sat in the spindle barrier that wait froze PWM ramping and the status file,
 #    so every M3 timed out after 30 s even with the spindle at speed.
-#  * cnc_spindle_wait.py: a barrier timeout during Resume now refuses (job stays paused)
-#    instead of letting the return move and RESUME continue.
+#  * cnc_spindle_wait.py: a rejected start (e.g. no telemetry) fails at once with the reason;
+#    missing telemetry fails after 3 s ("check the spindle battery"); any barrier failure during
+#    Resume refuses, so the return move and RESUME never run. Manual mode pauses for the operator.
+#  * Battery-sag warning: more throttle than at spin-up for the same unloaded RPM (warning only).
 # Run with sudo from the folder holding these files and SHA256SUMS. Refuses unless idle and
 # stopped; backs up; rolls back automatically if services do not come back healthy.
 set -eu

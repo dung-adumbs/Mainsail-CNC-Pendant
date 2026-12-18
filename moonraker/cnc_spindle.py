@@ -258,6 +258,43 @@ class SpindleController:
         self.pause_reason: Optional[str] = None
         self.pause_sent = False
         self.ready = False
+        # Battery-sag watch: unloaded throttle needed for the same RPM, per spin-up.
+        self.unloaded = False
+        self.sag_baseline_us: Optional[float] = None
+        self.sag_locked_since: Optional[float] = None
+        self.sag_high_since: Optional[float] = None
+        self.sag_warning: Optional[str] = None
+
+    SAG_SETTLE_S = 2.0      # locked and unloaded this long before taking the baseline
+    SAG_RISE_US = 30.0      # this much more throttle for the same RPM...
+    SAG_PERSIST_S = 5.0     # ...for this long means the battery is sagging
+
+    def _watch_battery_sag(self, moment: float) -> None:
+        """Warn when the spindle needs clearly more throttle for the same RPM while unloaded.
+
+        Voltage telemetry is not trustworthy on this ESC, but at a fixed RPM with no
+        cutting load the throttle needed rises as the battery voltage falls. Warning only.
+        """
+        if not self.unloaded:
+            self.sag_locked_since = None
+            self.sag_high_since = None
+            return
+        if self.sag_locked_since is None:
+            self.sag_locked_since = moment
+        if self.sag_baseline_us is None:
+            if moment - self.sag_locked_since >= self.SAG_SETTLE_S:
+                self.sag_baseline_us = self.pwm.pulse_us
+            return
+        rise = self.pwm.pulse_us - self.sag_baseline_us
+        if rise >= self.SAG_RISE_US:
+            self.sag_high_since = self.sag_high_since or moment
+            if moment - self.sag_high_since >= self.SAG_PERSIST_S:
+                self.sag_warning = (
+                    f"Battery may be getting low: the spindle needs {rise:.0f} µs more throttle for "
+                    f"{self.target_rpm:.0f} RPM than at spin-up (unloaded). Plan a battery change."
+                )
+        else:
+            self.sag_high_since = None
 
     def open(self) -> None:
         self.pwm.open_at_stop()
@@ -368,6 +405,7 @@ class SpindleController:
                 self.warning = None
             self.state = "locked"
             self.message = "Holding requested shaft RPM."
+            self._watch_battery_sag(moment)
         else:
             if error > 0 and self.pwm.pulse_us >= self.settings.maximum_run_us:
                 self.warning = (
@@ -378,6 +416,8 @@ class SpindleController:
                 self.warning = None
             self.state = "acquiring"
             self.message = "Adjusting PWM from live shaft-RPM feedback."
+        if self.sag_warning and not self.warning:
+            self.warning = self.sag_warning
         return pause_reason
 
     def can_start(self) -> bool:
@@ -410,7 +450,7 @@ class SpindleController:
                 f"Requested RPM must be {self.settings.minimum_rpm:.0f}-{self.settings.maximum_rpm:.0f}."
             )
         if not self.can_start():
-            raise RuntimeError("Fresh, safe spindle telemetry is required before Start.")
+            raise RuntimeError("No fresh spindle telemetry: check that the spindle battery is connected and the ESC is powered.")
         already_active = self.target_rpm > 0 or self.direct_pwm_us is not None or (self.latest and self.latest.shaft_rpm > 0)
         restoring = self.restart_required and abs(target_rpm - self.resume_programmed_rpm) < 0.5
         if restoring:
@@ -432,6 +472,12 @@ class SpindleController:
             self.state = "manual"
             self.message = "Manual spindle target recorded; waiting on operator confirmation."
             return
+        if not already_active:
+            # New spin-up (start, tool change, battery change): take a fresh sag baseline.
+            self.sag_baseline_us = None
+            self.sag_locked_since = None
+            self.sag_high_since = None
+            self.sag_warning = None
         start_pulse = self.pwm.pulse_us if already_active and self.pwm.pulse_us > self.settings.stop_us else self.settings.startup_us
         self.pwm.set_pulse(start_pulse)
         self.state = "acquiring"
@@ -617,6 +663,8 @@ class CNCSpindle:
             self.controller.warning = f"Unable to request PAUSE: {pause_error}. Spindle output maintained."
 
     async def _control_step(self) -> None:
+        context = getattr(self, "klippy_context", {}) or {}
+        self.controller.unloaded = context.get("feed_mode") == "travel" and context.get("job_state") == "printing"
         pause_reason = self.controller.tick()
         if self.controller.fault == "runtime_error":
             self.controller.fault = None
@@ -778,6 +826,7 @@ class CNCSpindle:
             "maximum_pulse_us": result["maximum_pulse_us"],
             "stale": result["stale"],
             "warning": result["warning"],
+            "start_rejected": self.__dict__.get("start_rejected"),
         }
         self.wait_status_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.wait_status_path.with_suffix(self.wait_status_path.suffix + ".tmp")
@@ -867,8 +916,10 @@ class CNCSpindle:
         async with self.lock:
             try:
                 self.controller.start_rpm(float(target_rpm))
+                self.start_rejected = None
                 self._publish_wait_status()
             except (TypeError, ValueError, RuntimeError) as error:
+                self.start_rejected = str(error)
                 self.controller.warning = f"G-code spindle start rejected: {error}"
                 self.controller.pause_reason = "G-code spindle start rejected"
                 self._publish_wait_status()

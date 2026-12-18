@@ -57,7 +57,7 @@ class SpindleWaitPathTest(unittest.TestCase):
 
 
 class SpindleWaitTimeoutTest(unittest.TestCase):
-    def run_timeout(self, paused):
+    def run_timeout(self, paused, status=None):
         import types
         scripts = []
         class Err(Exception): pass
@@ -73,7 +73,12 @@ class SpindleWaitTimeoutTest(unittest.TestCase):
                    "webhooks": types.SimpleNamespace(call_remote_method=lambda *a, **k: None),
                    "pause_resume": types.SimpleNamespace(is_paused=paused)}
         printer.lookup_object = objects.__getitem__
-        config = FakeConfig("/nonexistent/status.json"); config.printer = printer
+        path = "/nonexistent/status.json"
+        if status is not None:
+            import json, tempfile, time as _t
+            handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+            json.dump({"updated": _t.time() + 60, **status}, handle); handle.close(); path = handle.name
+        config = FakeConfig(path); config.printer = printer
         bridge = MODULE.CNCSpindleWait(config)
         gcmd = types.SimpleNamespace(get_float=lambda *a, **k: 16000.0, respond_info=lambda m: None, respond_raw=lambda m: None, error=Err)
         return bridge, gcmd, scripts, Err
@@ -82,6 +87,24 @@ class SpindleWaitTimeoutTest(unittest.TestCase):
         bridge, gcmd, scripts, _ = self.run_timeout(False)
         bridge.cmd_set(gcmd)
         self.assertEqual(scripts, ["PAUSE_BASE"])
+
+    def test_rejected_start_fails_fast_with_reason(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(False, {"state": "stopped", "target_rpm": 0, "stale": True, "start_rejected": "No fresh spindle telemetry: check that the spindle battery is connected"})
+        messages = []; gcmd.respond_raw = messages.append
+        bridge.cmd_set(gcmd)
+        self.assertEqual(scripts, ["PAUSE_BASE"]); self.assertIn("battery", messages[0])
+        self.assertLess(bridge.reactor.t, 3.0, "fails at once, not after 30 s")
+
+    def test_no_telemetry_fails_after_three_seconds(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(False, {"state": "warning", "target_rpm": 16000, "stale": True})
+        bridge.cmd_set(gcmd)
+        self.assertEqual(scripts, ["PAUSE_BASE"]); self.assertLess(bridge.reactor.t, 6.0)
+
+    def test_manual_mode_pauses_while_running_and_passes_at_resume(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(False, {"state": "manual", "target_rpm": 16000, "stale": True})
+        bridge.cmd_set(gcmd); self.assertEqual(scripts, ["PAUSE_BASE"])
+        bridge, gcmd, scripts, _ = self.run_timeout(True, {"state": "manual", "target_rpm": 16000, "stale": True})
+        bridge.cmd_set(gcmd); self.assertEqual(scripts, [])
 
     def test_timeout_during_resume_refuses(self):
         bridge, gcmd, scripts, Err = self.run_timeout(True)

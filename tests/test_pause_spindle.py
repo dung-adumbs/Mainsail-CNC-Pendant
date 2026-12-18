@@ -176,6 +176,37 @@ class PauseSpindleTest(unittest.TestCase):
             for t in adapter._klippy_tasks.values(): t.cancel()
         asyncio.run(scenario())
 
+    def test_battery_sag_warning_from_rising_unloaded_throttle(self):
+        ctl = self.controller()
+        ctl.start_rpm(16000)
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 32000, 16000.0)   # locked at target
+        ctl.unloaded = True
+        original = module.feedback_step
+        module.feedback_step = lambda *a: 0.0   # hold PWM fixed for the test
+        self.addCleanup(setattr, module, "feedback_step", original)
+        t = 1000.0
+        def tick(pwm):
+            nonlocal t
+            t += 1.0; ctl.last_frame_monotonic = t; ctl.pwm.pulse_us = pwm
+            ctl.tick(t)
+        for _ in range(4): tick(1915)
+        self.assertEqual(ctl.sag_baseline_us, 1915)
+        for _ in range(3): tick(1950)
+        self.assertIsNone(ctl.sag_warning, "needs to persist")
+        for _ in range(4): tick(1950)
+        self.assertIn("Battery may be getting low", ctl.sag_warning); self.assertIn("Battery", ctl.status()["warning"])
+        ctl.unloaded = False
+        for _ in range(3): tick(1990)   # cutting load raises throttle too: never a new baseline
+        self.assertEqual(ctl.sag_baseline_us, 1915)
+        ctl.force_stop("tool change"); ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 0, 0)
+        ctl.start_rpm(16000)
+        self.assertIsNone(ctl.sag_baseline_us); self.assertIsNone(ctl.sag_warning)
+
+    def test_start_without_telemetry_names_the_battery(self):
+        ctl = self.controller(); ctl.last_frame_monotonic = None
+        with self.assertRaisesRegex(RuntimeError, "battery"):
+            ctl.start_rpm(16000)
+
 
 if __name__ == "__main__":
     unittest.main()
