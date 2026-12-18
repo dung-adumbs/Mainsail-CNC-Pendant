@@ -34,6 +34,11 @@ def filename(document, setup, number, stage, batch_id):
     return '__'.join([clean(document, 24), f'S{stage:03d}-T{clean(number, 6)}', clean(setup, 24), batch_id])
 
 
+def job_filename(document, setup, tools, batch_id):
+    numbers = '-'.join('T' + clean(n, 6) for n in tools)
+    return '__'.join([clean(document, 24), clean(numbers, 30), clean(setup, 24), batch_id])
+
+
 def with_metadata(data, summary, operations):
     def line(key, value):
         # JSON escapes newlines and control characters; metadata cannot inject commands.

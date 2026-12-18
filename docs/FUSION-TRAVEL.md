@@ -24,29 +24,20 @@ Each marker applies to exactly its immediately following linear move. Segmented 
 
 Only genuine rapid intent reported by Fusion is classified as rapid in linear callbacks; a high cutting move is not inferred to be travel. If Fusion does not retain that intent, the move remains CUT/LINK and cannot be accelerated by the optimizer. Explicit post-generated positioning also receives appropriate markers. Raising Z precedes XY positioning, which precedes lowering Z.
 
-## Files → Optimize travel
+## Post 0.15: no optimizer step
 
-1. Upload a newly posted marked file. Files identifies **optimizer ready**. Older/unmarked files stay unmodified; repost them instead of manually adding a compatibility header.
-2. Choose **Optimize travel…**, enter XY travel and upward-Z retract rates in **mm/min**, then **Preview**.
-3. Review eligible/changed move counts, declared clearance and nominal time estimates. Machine velocity limits are checked with current and programmed run overrides. Estimates exclude pauses, acceleration, controller limits and unknown initial motion; they are not completion-time promises.
-4. Choose **Create optimized copy**. A new file goes into `gcodes/cnc_optimized/` with source/output SHA-256 provenance. Preview alone writes nothing. The source is hashed again, and changed sources require another preview. Existing files are never overwritten.
-5. Choose **Stage & verify copy**. The ordinary full scan, macro-profile, offset and Start guards still apply. Creating a file never starts motion.
+Post 0.15 writes the final travel feeds itself (defaults: XY 39000 mm/min and Z 6000 mm/min, the LowRider `max_velocity` and `max_z_velocity`; Klipper clamps to its limits) and emits `CNC_SPINDLE_FEED_MODE CUT=0/1` whenever the move class changes, so cutting moves follow the spindle/chip-load feed and travel follows the Pendant rapid %. The Pi travel optimizer, its preview/create/stage screens and the `cnc_optimized/` copies were removed. Lower the post's travel properties in Fusion, or the live rapid %, for a gentler machine.
 
-Only marked level XY travel at/above declared clearance and proven upward vertical retracts can receive replacement feeds. Cutting, plunges, descents, uncertain initial moves and unproven links keep their original feeds. V1 requires G90/G21, linear G1 moves and explicit F on every move, and refuses unsupported syntax or inconsistent markers. Re-optimizing a copy is refused; use the original marked source. Files are limited to 64 MiB for preparation.
-
-Original header time metadata becomes stale after feed changes; the optimized header says so. Source bounds are unchanged because the converter changes only F words. Subsequent tool/work offset changes still require the ordinary verifier to reevaluate travel.
+The CNC Outbox add-in posts each tool stage and joins them on the PC into one job. Between stages it inserts `CNC_TOOL_CHANGE STAGE=n TOOL=t CLEARANCE=z`, which stops the spindle, re-checks that the tool is at the travel plane and pauses. Resume returns spindle-off at clearance; the next stage's own `M3` then waits for usable RPM before any cutting move.
 
 ## Backend installation and recovery
 
-Install `cnc_travel_optimize.py` alongside `cnc_preflight.py` and `cnc_gcode_scan.py` in Moonraker's components directory. Restart Moonraker only while idle after backing up all affected modules. This adds no Klipper macro or wiring changes. The webpage installer still does not install backend modules automatically.
-
-Rollback restores the matching previous UI and Moonraker modules together and restarts Moonraker while idle. Keep the prior CPS before updating a local post. Existing G-code files are never edited by this installation. Supervise initial air tests of newly posted/optimized programs before cutting.
-
-## Validation and attribution
-
-Automated tests exercise marker boundaries, geometry preservation, cutting/plunge feed preservation, malformed/legacy files, unknown starting positions, paused coordinate invalidation, stale-source rejection, active-job blocking and run-override limits. Post callback tests exercise CAM intent and retract/XY/lower ordering. Autodesk's installed post engine also interrogates the CPS successfully. This is not equivalent to posting every CAM strategy through Fusion or physical commissioning.
+Moonraker needs `cnc_preflight.py` and `cnc_gcode_scan.py`; Klipper needs the reference `cnc_macros.cfg` (including `CNC_TOOL_CHANGE`). Restart only while idle, after a backup, and rehome afterwards. Supervise initial air tests of newly posted programs before cutting.
 
 Design ideas were informed by the V1E discussions on [Fusion posts](https://forum.v1e.com/t/fusion-360-post-processor/49534) and [rapid conversion](https://forum.v1e.com/t/rapid-movements-for-fusion360-gcode-script/51379), and Autodesk's [post API](https://cam.autodesk.com/posts/reference/classPostProcessor.html). No third-party post was copied into this implementation.
+
+# Version history (older posts)
+
 # Same-tool Manual NC stops (post 0.6)
 
 Ordinary Manual NC Stop and Optional Stop entries are same-tool fastener/inspection pauses. No special note text is required. The post emits `; CNC_PAUSE: SAME_TOOL_RETURN` immediately before `PAUSE_BASE`, allowing the optimizer to retain planned coordinates across that stop. Startup/tool setup pauses remain conservative. This post still rejects multiple tools in one file. Resume verification and return-path checks remain required; this marker does not authorize a zero change or bypass preflight. Previously posted files must be reposted to get the new markers.

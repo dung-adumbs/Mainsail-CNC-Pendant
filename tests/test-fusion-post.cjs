@@ -23,7 +23,7 @@ function context(){
  assert(output.indexOf('; CNC_MOVE: TRAVEL_XY')<output.indexOf('; CNC_MOVE: POSITION_Z'));
  for(let i=0;i<output.length;i++)if(output[i].startsWith('G1'))assert(output[i-1].startsWith('; CNC_MOVE:'));
 }
-assert(source.includes('CNC_PENDANT_OPTIMIZER: V1'));assert(source.includes('CNC_POST_VERSION:'));assert(source.includes('CNC_TRAVEL_CLEARANCE_MM:'));
+assert(source.includes('CNC_FEED_MODE: V1'));assert(!source.includes('CNC_PENDANT_OPTIMIZER'));assert(source.includes('CNC_POST_VERSION:'));assert(source.includes('CNC_TRAVEL_CLEARANCE_MM:'));
 {
  const {c,output}=context();c.emittedPosition={X:0,Y:0,Z:2};c.onRapid(5,0,2);
  assert(!output.includes('; CNC_MOVE: TRAVEL_XY'));assert(output.filter(x=>x.startsWith('G1')).every(x=>x.endsWith('F180.0')));
@@ -33,7 +33,7 @@ assert(source.includes('CNC_PENDANT_OPTIMIZER: V1'));assert(source.includes('CNC
  const section={type:1,isMultiAxis:()=>false,workPlane:{forward:{x:0,y:0,z:1}},workOffset:1,getTool:()=>tool,getForceToolChange:()=>false,getGlobalRange:()=>range(0,30),getGlobalZRange:()=>range(-1,10),getInitialPosition:()=>({x:0,y:0,z:5})};
  Object.assign(c,{unit:1,TYPE_MILLING:1,Vector:function(x,y,z){Object.assign(this,{x,y,z})},isSameDirection:()=>true,getNumberOfSections:()=>1,getSection:()=>section,currentSection:section,setRotation(){},getFramePosition:p=>p,getParameter:()=> 'Test operation',spindleSpeed:12000,tool,programName:'MARKER_TEST'});
  c.onOpen();c.onSection();c.onLinear(0,0,-1,100);c.onLinear(20,0,-1,250);c.onRapid(20,0,10);c.onRapid(30,20,10);c.onSectionEnd();c.onClose();
- assert(output.includes('; CNC_PENDANT_OPTIMIZER: V1'));assert(output.includes('M3 S12000'));assert(output.includes('M5'));assert(output.includes('; CNC_RPM_CHANGE_V1: {"from":null,"to":12000,"reason":"section"}'));
+ assert(output.includes('; CNC_FEED_MODE: V1'));assert(output.includes('M3 S12000'));assert(output.includes('M5'));assert(output.includes('; CNC_RPM_CHANGE_V1: {"from":null,"to":12000,"reason":"section"}'));
  for(let i=0;i<output.length;i++)if(output[i].startsWith('G1')){assert(output[i-1].startsWith('; CNC_MOVE:'));assert(/ F[\d.]+$/.test(output[i]));}
  if(process.env.CNC_FIXTURE_OUTPUT)fs.writeFileSync(process.env.CNC_FIXTURE_OUTPUT,output.join('\n')+'\n');
 }
@@ -72,3 +72,13 @@ console.log('PASS: CAM intent, explicit feeds, segmented markers, retract/XY/low
 }
 
 {const {c}=context();c.onParameter('job-description','P38 FASTEN ONLY');assert.equal(c.setupName(),'P38 FASTEN ONLY');}
+
+{
+ // 0.15: the post itself switches Klipper between cutting feed and rapid override.
+ const {c,output}=context();c.emittedPosition={X:0,Y:0,Z:2};c.onLinear(20,0,2,250);c.onLinear(30,0,2,250);c.movement=0;c.onRapid(30,0,10);c.onRapid(40,0,10);c.movement=1;c.onLinear(40,0,-1,100);
+ const modes=output.filter(x=>x.startsWith('CNC_SPINDLE_FEED_MODE'));
+ assert.deepEqual(modes,['CNC_SPINDLE_FEED_MODE CUT=1','CNC_SPINDLE_FEED_MODE CUT=0','CNC_SPINDLE_FEED_MODE CUT=1'],'mode lines only on change: '+modes);
+ for(let i=0;i<output.length;i++)if(output[i].startsWith('CNC_SPINDLE_FEED_MODE')){assert(output[i+1].startsWith('; CNC_MOVE:'));assert(output[i+2].startsWith('G1'));}
+ const travel=output.findIndex(x=>x==='; CNC_MOVE: TRAVEL_XY');assert(output.slice(0,travel).reverse().find(x=>x.startsWith('CNC_SPINDLE_FEED_MODE'))==='CNC_SPINDLE_FEED_MODE CUT=0');
+}
+console.log('PASS: post-emitted feed mode switching.');

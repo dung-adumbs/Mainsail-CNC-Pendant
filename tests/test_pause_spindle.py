@@ -153,6 +153,126 @@ class PauseSpindleTest(unittest.TestCase):
         self.assertEqual(adapter.controller.pwm.pulse_us, 1000)
         self.assertEqual(adapter.controller.target_rpm, 0)
 
+    def test_blocked_klipper_gcode_never_freezes_control_loop(self):
+        # Klipper's G-code queue is busy while CNC_SPINDLE_SET waits for RPM. The
+        # control loop must keep ticking PWM and publishing status meanwhile.
+        async def scenario():
+            adapter = object.__new__(module.CNCSpindle)
+            adapter.controller = self.controller(); adapter.controller.start_rpm(16000)
+            adapter.settings = types.SimpleNamespace(feed_update_interval_s=0.0, telemetry_log_interval_s=1e9)
+            adapter.next_context_at = adapter.next_feed_at = adapter.next_log_at = 0.0
+            adapter.last_feed_percent = 100.0
+            adapter.klippy_context = {"manual_feed_percent": 100.0, "effective_feed_percent": 100.0, "feed_mode": "cut", "job_state": "printing"}
+            adapter._log_telemetry = lambda: None
+            published = []
+            adapter._publish_wait_status = lambda: published.append(1)
+            never = asyncio.Event()
+            async def blocked(*_a, **_k): await never.wait()
+            adapter.klippy_apis = types.SimpleNamespace(run_gcode=blocked, query_objects=blocked)
+            for _ in range(5):
+                await asyncio.wait_for(adapter._control_step(), 0.5)
+            self.assertEqual(len(published), 5)
+            self.assertEqual(len([t for t in adapter._klippy_tasks.values() if not t.done()]), 2, "one pending request per kind, not a pile-up")
+            for t in adapter._klippy_tasks.values(): t.cancel()
+        asyncio.run(scenario())
+
+    def test_battery_sag_warning_from_rising_unloaded_throttle(self):
+        ctl = self.controller()
+        ctl.start_rpm(16000)
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 32000, 16000.0)   # locked at target
+        ctl.unloaded = True
+        original = module.feedback_step
+        module.feedback_step = lambda *a: 0.0   # hold PWM fixed for the test
+        self.addCleanup(setattr, module, "feedback_step", original)
+        t = 1000.0
+        def tick(pwm):
+            nonlocal t
+            t += 1.0; ctl.last_frame_monotonic = t; ctl.pwm.pulse_us = pwm
+            ctl.tick(t)
+        for _ in range(4): tick(1915)
+        self.assertEqual(ctl.sag_baseline_us, 1915)
+        for _ in range(3): tick(1950)
+        self.assertIsNone(ctl.sag_warning, "needs to persist")
+        for _ in range(4): tick(1950)
+        self.assertIn("Battery may be getting low", ctl.sag_warning); self.assertIn("Battery", ctl.status()["warning"])
+        ctl.unloaded = False
+        for _ in range(3): tick(1990)   # cutting load raises throttle too: never a new baseline
+        self.assertEqual(ctl.sag_baseline_us, 1915)
+        ctl.force_stop("tool change"); ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 0, 0)
+        ctl.start_rpm(16000)
+        self.assertIsNone(ctl.sag_baseline_us); self.assertIsNone(ctl.sag_warning)
+
+    def test_start_without_telemetry_names_the_battery(self):
+        ctl = self.controller(); ctl.last_frame_monotonic = None
+        with self.assertRaisesRegex(RuntimeError, "battery"):
+            ctl.start_rpm(16000)
+
+    def test_raised_throttle_without_rotation_rearms_at_stop_pulse(self):
+        # Battery pulled while running left 1915 us; ESC will not arm at high throttle.
+        ctl = self.controller(); ctl.start_rpm(16000); ctl.pwm.pulse_us = 1915
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 0, 0.0)   # powered again, not turning
+        ctl.last_frame_monotonic = module.time.monotonic()
+        ctl.target_rpm = 0; ctl.programmed_rpm = 0   # simulate a fresh start request
+        ctl.start_rpm(16000)
+        self.assertEqual(ctl.pwm.pulse_us, 1000, "stop pulse first so the ESC can arm")
+        t = module.time.monotonic()
+        ctl.last_frame_monotonic = t + 0.5; ctl.tick(t + 0.5); self.assertEqual(ctl.pwm.pulse_us, 1000)
+        ctl.last_frame_monotonic = t + 1.2; ctl.tick(t + 1.2); self.assertGreater(ctl.pwm.pulse_us, 1100, "then spin up from the startup pulse")
+
+    def test_turning_shaft_inherits_throttle(self):
+        ctl = self.controller(); ctl.start_rpm(16000); ctl.pwm.pulse_us = 1915
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 32000, 16000.0); ctl.last_frame_monotonic = module.time.monotonic()
+        ctl.start_rpm(15000)
+        self.assertEqual(ctl.pwm.pulse_us, 1915)
+
+    def test_paused_job_losing_telemetry_stops_spindle_and_keeps_rpm(self):
+        async def scenario():
+            adapter = object.__new__(module.CNCSpindle)
+            adapter.controller = self.controller(); adapter.controller.start_rpm(16000); adapter.controller.pwm.pulse_us = 1915
+            adapter.controller.last_frame_monotonic = module.time.monotonic() - 10   # battery removed 10 s ago
+            adapter.settings = types.SimpleNamespace(feed_update_interval_s=1e9, telemetry_log_interval_s=1e9)
+            adapter.next_context_at = adapter.next_feed_at = adapter.next_log_at = 1e18
+            adapter.klippy_context = {"job_state": "paused", "feed_mode": "travel"}
+            adapter._publish_wait_status = lambda: None
+            await adapter._control_step()
+            self.assertEqual(adapter.controller.pwm.pulse_us, 1000)
+            self.assertTrue(adapter.controller.restart_required); self.assertEqual(adapter.controller.resume_programmed_rpm, 16000)
+        asyncio.run(scenario())
+
+    def test_printing_job_losing_telemetry_keeps_output(self):
+        async def scenario():
+            adapter = object.__new__(module.CNCSpindle)
+            adapter.controller = self.controller(); adapter.controller.start_rpm(16000); adapter.controller.pwm.pulse_us = 1915
+            adapter.controller.arm_until = None   # spin-up long finished
+            adapter.controller.last_frame_monotonic = module.time.monotonic() - 10
+            adapter.settings = types.SimpleNamespace(feed_update_interval_s=1e9, telemetry_log_interval_s=1e9)
+            adapter.next_context_at = adapter.next_feed_at = adapter.next_log_at = 1e18
+            adapter.klippy_context = {"job_state": "printing", "feed_mode": "cut"}
+            adapter._publish_wait_status = lambda: None
+            adapter.klippy_apis = types.SimpleNamespace(run_gcode=AsyncMock())
+            await adapter._control_step()
+            self.assertEqual(adapter.controller.pwm.pulse_us, 1915, "never cut output while cutting")
+        asyncio.run(scenario())
+
+    def test_stall_after_reaching_speed_requests_pause(self):
+        ctl = self.controller(); ctl.start_rpm(16000)
+        original = module.feedback_step; module.feedback_step = lambda *a: 0.0
+        self.addCleanup(setattr, module, "feedback_step", original)
+        t = 5000.0
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 32000, 16000.0); ctl.last_frame_monotonic = t; ctl.tick(t)
+        self.assertTrue(ctl.reached_target)
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 0, 0.0)
+        for dt in (1.0, 2.0, 3.0):
+            ctl.last_frame_monotonic = t + dt; reason = ctl.tick(t + dt)
+        self.assertIn("stalled", reason or ""); self.assertIn("stalled", ctl.warning)
+
+    def test_spin_up_from_rest_is_not_a_stall(self):
+        ctl = self.controller(); ctl.start_rpm(16000)
+        t = 7000.0
+        for dt in range(5):
+            ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 0, 0.0); ctl.last_frame_monotonic = t + dt
+            self.assertIsNone(ctl.tick(t + dt))
+
 
 if __name__ == "__main__":
     unittest.main()
