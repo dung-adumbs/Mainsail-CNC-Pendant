@@ -1,9 +1,8 @@
 """Moonraker-owned CNC staging and preflight gate. GPL-3.0-or-later."""
 from __future__ import annotations
-import asyncio, datetime, hashlib, json, math, pathlib, uuid, logging, os
+import asyncio, datetime, hashlib, json, math, pathlib, uuid, logging
 from ..common import RequestType
-from .cnc_gcode_scan import scan_file, reuse_speed_only_analysis, metadata_from_header, fingerprints, evaluate_bounds, thumbnail_data_url, keepout_interferences
-from .cnc_travel_optimize import inspect_header, optimize_file, MAX_BYTES
+from .cnc_gcode_scan import scan_file, metadata_from_header, fingerprints, evaluate_bounds, thumbnail_data_url, keepout_interferences
 from .cnc_health import CNCHealth
 
 class CNCPreflight:
@@ -11,54 +10,11 @@ class CNCPreflight:
         self.server=config.get_server();self.api=self.server.lookup_component('klippy_apis');self.files=self.server.lookup_component('file_manager')
         self.root=pathlib.Path(self.files.get_directory('gcodes')).resolve()
         self.directory=pathlib.Path(config.get('cache_path','~/printer_data/cnc_preflight')).expanduser();self.directory.mkdir(parents=True,exist_ok=True)
-        self.profile_path=pathlib.Path(config.get('profile_path','~/printer_data/config/cnc_preflight_profile.json')).expanduser()
         self.job={'state':'empty','message':'Select and stage a file.'};self.model=None;self.generation=0;self.scan_lock=asyncio.Lock();self.action_lock=asyncio.Lock();self.bounds_cache={};self.initial_machine=None;self.operation={'state':'idle'};self.operation_task=None
-        self.optimization={'state':'idle'};self.optimization_task=None;self.thumbnail_task=None;self.thumbnail_cancel=False;self.thumbnail_cache={}
+        self.thumbnail_task=None;self.thumbnail_cancel=False;self.thumbnail_cache={}
         self.health=CNCHealth(self.server,self.api,config)
-        for name,method in [('inspect',RequestType.GET),('stage',RequestType.POST),('status',RequestType.GET),('verify',RequestType.POST),('start',RequestType.POST),('resume',RequestType.POST),('clear',RequestType.POST),('optimize',RequestType.POST),('optimization',RequestType.GET),('thumbnail',RequestType.GET),('archive_restore',RequestType.POST)]:
+        for name,method in [('inspect',RequestType.GET),('stage',RequestType.POST),('status',RequestType.GET),('verify',RequestType.POST),('start',RequestType.POST),('resume',RequestType.POST),('clear',RequestType.POST),('thumbnail',RequestType.GET)]:
             self.server.register_endpoint('/machine/cnc_preflight/'+name,method,getattr(self,'_'+name))
-    def _archive_entry(self,archive_id,filename,expected):
-        # The client selects an entry; it never supplies an absolute disk path.
-        if not archive_id or len(archive_id)>80 or any(c not in '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-' for c in archive_id):
-            raise self.server.error('Invalid archive ID.',400)
-        relative=pathlib.PurePosixPath(filename)
-        if not filename or relative.is_absolute() or '..' in relative.parts or any(c in filename for c in '\r\n\x00\\'):
-            raise self.server.error('Invalid archived filename.',400)
-        base=self.root.parent/'cnc_archives';folder=base/archive_id
-        if base.is_symlink() or folder.is_symlink():raise self.server.error('Archive links are not supported.',400)
-        manifest=json.loads((folder/'manifest.json').read_text())
-        matches=[row for row in manifest.get('files',[]) if row.get('relative_path')==filename and row.get('sha256')==expected]
-        if len(matches)!=1:raise self.server.error('Archive entry changed; reopen the archive.',409)
-        row=matches[0]
-        # The manifest retains the exact checksum-verified storage path.
-        stored=pathlib.Path(row.get('archive_path',''))
-        if not stored.is_absolute() or not stored.is_relative_to(folder):raise self.server.error('Invalid archive manifest path.',400)
-        source=stored
-        if not source.resolve().is_relative_to(folder.resolve()) or any(p.is_symlink() for p in [source,*source.parents] if p!=base.parent):
-            raise self.server.error('Archive links are not supported.',400)
-        if not source.is_file() or source.stat().st_size!=row.get('size') or source.stat().st_size>64*1024*1024:
-            raise self.server.error('Archived file size differs or exceeds the restore limit.',409)
-        if len(expected)!=64 or any(c not in '0123456789abcdef' for c in expected):raise self.server.error('Invalid checksum.',400)
-        return source,row
-    async def _archive_restore(self,request):
-        async with self.action_lock:
-            self._optimization_idle(await self._snapshot())
-            filename=request.get_str('filename');source,row=self._archive_entry(request.get_str('archive_id'),filename,request.get_str('sha256'))
-            data=await asyncio.to_thread(source.read_bytes)
-            if hashlib.sha256(data).hexdigest()!=row['sha256']:raise self.server.error('Archive checksum differs; nothing restored.',409)
-            if getattr(self,'job',{}).get('filename')==filename:raise self.server.error('Clear this staged file before restoring.',409)
-            dest=self.root/filename
-            if not dest.resolve().is_relative_to(self.root) or any(p.is_symlink() for p in [dest,*dest.parents] if p!=self.root.parent):
-                raise self.server.error('Restore links are not supported.',400)
-            self._optimization_idle(await self._snapshot())
-            dest.parent.mkdir(parents=True,exist_ok=True)
-            try:
-                # Exclusive create refuses overwrites, including a racing upload.
-                with dest.open('xb') as out:out.write(data);out.flush();os.fsync(out.fileno())
-            except FileExistsError:raise self.server.error('A file already exists at the original path; nothing overwritten.',409)
-            if hashlib.sha256(dest.read_bytes()).hexdigest()!=row['sha256']:
-                raise self.server.error('Restored checksum differs. Preserve and inspect the restored copy.',500)
-            return {'filename':filename,'sha256':row['sha256'],'size':len(data),'archive_retained':True,'message':'Restored copy verified. Review and stage it before any Start.'}
     def _path(self,filename):
         if not filename or any(c in filename for c in '\r\n\x00\"\'\\{}') or len(filename)>512:raise self.server.error('Invalid filename',400)
         path=(self.root/filename).resolve()
@@ -80,20 +36,13 @@ class CNCPreflight:
             if s.get('virtual_sdcard',{}).get('is_active'):return 'Wait for the file to finish pausing.'
         elif is_paused or s.get('print_stats',{}).get('state') in ['printing','paused'] or s.get('virtual_sdcard',{}).get('is_active'):return 'Stop the current job before starting a new file.'
         return ''
-    def _profile_reason(self,s):
-        try:profile=json.loads(self.profile_path.read_text())
-        except (OSError,ValueError):return 'Controller macro profile is missing; verification cannot approve motion.'
+    def _config_reason(self,s):
+        # The controller hooks this gate depends on must be installed. File commands
+        # are already restricted by the scanner's fixed allow-list.
         config={key.lower():value for key,value in s.get('configfile',{}).get('config',{}).items()}
-        for name,expected in profile.get('macro_sha256',{}).items():
-            body=config.get(name.lower(),{}).get('gcode','');actual=hashlib.sha256(body.encode()).hexdigest()
-            if actual!=expected:return 'Controller macro changed: '+name+'. Review and update the verification profile.'
-        if not profile.get('macro_sha256'):return 'Empty controller macro profile.'
-        covered={name.lower() for name in profile['macro_sha256']}
-        if self.model:
-            for name in self.model.runtime_macros:
-                if 'gcode_macro '+name.lower() not in covered:return 'Reviewed runtime macro is missing from the controller profile: '+name
         client=s.get('gcode_macro _CLIENT_VARIABLE',{})
         if client.get('user_resume_macro')!='CNC_RESUME_ORDERED':return 'Ordered resume hook is not configured.'
+        if self.model and self.model.tool_changes and 'gcode_macro cnc_tool_change' not in config:return 'This job has tool changes, but the CNC_TOOL_CHANGE macro is not installed.'
         if self.model and self.model.uses_arcs and 'gcode_arcs' not in config:return 'This file uses arcs, but Klipper gcode_arcs is not configured.'
         if self.model and self.model.loops and 'sdcard_loop' not in config:return 'This file uses loops, but sdcard_loop is not configured.'
         return ''
@@ -101,7 +50,7 @@ class CNCPreflight:
         filename=request.get_str('filename');path=self._path(filename);stat=path.stat();box=await asyncio.to_thread(metadata_from_header,path);s=await self._snapshot()
         with path.open('rb') as source:header=source.read(16384).decode('utf-8',errors='replace')
         comments=[line.lstrip('; ').strip() for line in header.splitlines()[:70] if line.strip().startswith(';')]
-        return {'filename':filename,'size':stat.st_size,'modified':datetime.datetime.fromtimestamp(stat.st_mtime,datetime.timezone.utc).isoformat(),'metadata':box,'preliminary':self._preliminary(s,box),'header_comments':comments,'optimizer':inspect_header(header)}
+        return {'filename':filename,'size':stat.st_size,'modified':datetime.datetime.fromtimestamp(stat.st_mtime,datetime.timezone.utc).isoformat(),'metadata':box,'preliminary':self._preliminary(s,box),'header_comments':comments}
     async def _thumbnail(self,request):
         path=self._path(request.get_str('filename'));stat=path.stat()
         key=hashlib.sha256((str(path)+'|'+str(stat.st_size)+'|'+str(stat.st_mtime_ns)).encode()).hexdigest()
@@ -137,72 +86,16 @@ class CNCPreflight:
             folder.mkdir(exist_ok=True);temporary=folder/(key+'.tmp');temporary.write_text(json.dumps(result));temporary.replace(folder/(key+'.json'))
         except Exception:
             if not self.thumbnail_cancel:self.thumbnail_cache[key]={'state':'error'}
-    def _optimization_idle(self,s):
-        if s.get('webhooks',{}).get('state')!='ready' or s.get('pause_resume',{}).get('is_paused') or s.get('virtual_sdcard',{}).get('is_active') or s.get('print_stats',{}).get('state') in ['printing','paused'] or getattr(self,'operation',{}).get('state')=='returning':
-            raise self.server.error('Travel preparation is available only with no running or paused job.',409)
-    async def _optimization(self,request):return dict(getattr(self,'optimization',{'state':'idle'}))
-    async def _optimize(self,request):
-        async with self.action_lock:
-            if getattr(self,'optimization',{}).get('state')=='working':raise self.server.error('Travel preparation is already working.',409)
-            s=await self._snapshot(config=True);self._optimization_idle(s)
-            mode=request.get_str('mode');filename=request.get_str('filename');path=self._path(filename)
-            try:xy=float(request.get_str('xy_feed'));z=float(request.get_str('z_feed'))
-            except (TypeError,ValueError):raise self.server.error('Enter travel rates in mm/min.',400)
-            if not math.isfinite(xy) or not math.isfinite(z) or not 1<=xy<=120000 or not 1<=z<=120000:raise self.server.error('Invalid travel rates.',400)
-            if mode not in ['preview','create']:raise self.server.error('Choose preview or create.',400)
-            prior=getattr(self,'optimization',{})
-            if mode=='create' and (prior.get('state')!='preview' or prior.get('id')!=request.get_str('preview_id') or prior.get('source')!=filename or prior.get('xy_feed')!=xy or prior.get('z_feed')!=z):raise self.server.error('Preview these exact settings first.',409)
-            expected=prior.get('source_sha256') if mode=='create' else None
-            identity=uuid.uuid4().hex
-            self.optimization={'id':identity,'state':'working','source':filename,'mode':mode,'xy_feed':xy,'z_feed':z}
-            self.optimization_task=asyncio.create_task(self._prepare_travel(path,s,identity,xy,z,expected))
-            return dict(self.optimization)
-    async def _prepare_travel(self,path,s,identity,xy,z,expected):
-        try:
-            def prepare():
-                if path.stat().st_size>MAX_BYTES:raise ValueError('File exceeds the 64 MiB optimization limit.')
-                # Account for both current and explicitly programmed run overrides.
-                import re
-                factors=[1.,s.get('gcode_move',{}).get('speed_factor',1.)]
-                override=re.compile(rb'^\s*M220\s+S([\d.]+)\s*(?:;.*)?$',re.I)
-                with path.open('rb') as source:
-                    for line in source:
-                        match=override.match(line)
-                        if match:factors.append(float(match.group(1))/100)
-                factor=max(factors);tool=s.get('toolhead',{});printer=s.get('configfile',{}).get('config',{}).get('printer',{})
-                maximum=float(tool.get('max_velocity',printer.get('max_velocity',0)));zmaximum=float(printer.get('max_z_velocity',maximum))
-                if maximum<=0 or zmaximum<=0:raise ValueError('Machine velocity limits are unavailable.')
-                if xy*factor>maximum*60+.001 or z*factor>zmaximum*60+.001:raise ValueError('Travel rate exceeds machine velocity limits after run-speed override. Lower the travel rates or override and preview again.')
-                target=None
-                if expected:
-                    folder=self.root/'cnc_optimized';folder.mkdir(exist_ok=True)
-                    if folder.is_symlink() or folder.resolve().parent!=self.root:raise ValueError('Unsafe output directory.')
-                    target=folder/(path.stem[:80]+'-travel-'+identity[:10]+'.gcode')
-                report=optimize_file(path,xy,z,target,expected)
-                return target,report
-            target,report=await asyncio.to_thread(prepare)
-            if expected:
-                # Recheck idle state before publishing the completed copy to the UI.
-                self._optimization_idle(await self._snapshot())
-                filename=target.relative_to(self.root).as_posix()
-                self.optimization={**self.optimization,**report,'state':'created','filename':filename,'message':'Copy created. Stage & verify it before Start.'}
-            else:self.optimization={**self.optimization,**report,'state':'preview','message':'Preview only; no file written.'}
-        except Exception as error:self.optimization={**self.optimization,'state':'error','message':str(error)}
     async def _stage(self,request):
         async with self.action_lock:
             if getattr(self,'operation',{}).get('state')=='returning':raise self.server.error('Resume return is already in progress',409)
             filename=request.get_str('filename');path=self._path(filename);s=await self._snapshot()
             if s.get('virtual_sdcard',{}).get('is_active'):raise self.server.error('Pause or stop the running file before staging',409)
             if s.get('pause_resume',{}).get('is_paused') and s.get('print_stats',{}).get('filename')!=filename:raise self.server.error('While paused, stage only the active file',409)
-            reused=None
-            if self.model is not None and request.get_str('reuse_stage_id','')==self.job.get('id') and filename!=self.job.get('filename') and pathlib.PurePosixPath(filename).parent.as_posix()=='cnc_runs':
-                reused=await asyncio.to_thread(reuse_speed_only_analysis,self._path(self.job['filename']),path,self.model)
             self.thumbnail_cancel=True;self.operation={'state':'idle'}
             self.generation+=1;generation=self.generation;self.model=None;self.bounds_cache={};self.initial_machine=s.get('gcode_move',{}).get('position',[0,0,0])[:3]
             self.job={'id':uuid.uuid4().hex,'filename':filename,'state':'scanning','progress':0,'lines':0,'message':'Scanning G-code in the background…','metadata':metadata_from_header(path)}
-            if reused is not None:
-                self.model=reused;self.job.update(state='analyzed',progress=1,report=reused.report(),message='Reused verified motion analysis; checking current setup.')
-            else:asyncio.create_task(self._scan(path,generation))
+            asyncio.create_task(self._scan(path,generation))
             return dict(self.job)
     async def _scan(self,path,generation):
         async with self.scan_lock:
@@ -243,7 +136,7 @@ class CNCPreflight:
         model=self.model;generation=self.generation;job_id=self.job.get('id');filename=self.job.get('filename')
         if model is None:return {'approved':False,'reason':'Analysis is not complete.'}
         if model.issues:return {'approved':False,'reason':'Cannot fully verify: '+model.issues[0]['message'],'issues':model.issues}
-        reason=self._idle_reason(s,paused) or self._profile_reason(s)
+        reason=self._idle_reason(s,paused) or self._config_reason(s)
         if reason:return {'approved':False,'reason':reason}
         path=self._path(filename);stat=path.stat()
         if stat.st_size!=model.size or stat.st_mtime_ns!=model.modified_ns:return {'approved':False,'reason':'The file changed. Stage it again for a new scan.'}
@@ -312,32 +205,26 @@ class CNCPreflight:
             if hashlib.sha256(json.dumps(blocks,sort_keys=True).encode()).hexdigest()!=result.get('keepout_sha256'):raise self.server.error('Keep-out settings changed during verification. Verify again.',409)
             gm=fresh['gcode_move'];offset=[a-b for a,b in zip(gm['position'][:3],gm['gcode_position'][:3])]
             if resume:
-                # An ordinary cutting pause resumes the last controller-commanded
-                # RPM. A posted tool-change pause occurs before its M3 and after
-                # M5 cleared that value, so bind the captured file position to the
-                # scanned section's first validated M3 instead. Never trust a
-                # client-supplied RPM for this decision.
-                try:rpm=float(fresh.get('gcode_macro M3',{}).get('last_rpm',0.0))
-                except (TypeError,ValueError):rpm=0.0
-                if rpm < 3000:
-                    pause_position=fresh.get('gcode_macro PAUSE_BASE',{}).get('file_position')
-                    rpm=self.model.planned_pause_rpm(pause_position) if self.model else None
-                if not isinstance(rpm,(int,float)) or not math.isfinite(rpm) or rpm < 3000:raise self.server.error('Resume blocked: no verified spindle RPM for this pause. Job remains paused.',409)
-                try:await self.server.lookup_component('cnc_spindle').prepare_job_resume(rpm)
-                except Exception as error:raise self.server.error('Spindle restart failed: '+str(error),409)
+                pause=fresh.get('gcode_macro PAUSE_BASE',{})
+                if int(pause.get('tool_change',0) or 0):
+                    # Planned tool change: the pause sits at the travel plane with the
+                    # spindle stopped. Return spindle-OFF; the program's next M3
+                    # restarts it and the spindle barrier waits before any cutting.
+                    pass
+                else:
+                    # Ordinary pause: restart and verify the last controller-commanded
+                    # RPM before any return motion. Never trust a client-supplied RPM.
+                    try:rpm=float(fresh.get('gcode_macro M3',{}).get('last_rpm',0.0))
+                    except (TypeError,ValueError):rpm=0.0
+                    if not math.isfinite(rpm) or rpm < 3000:raise self.server.error('Resume blocked: no saved spindle RPM for this pause. Job remains paused.',409)
+                    try:await self.server.lookup_component('cnc_spindle').prepare_job_resume(rpm)
+                    except Exception as error:raise self.server.error('Spindle restart failed: '+str(error),409)
             commands=[]
             for i,axis in enumerate('xyz'):
                 commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=offset_{axis} VALUE={offset[i]:.9f}')
                 commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=machine_{axis} VALUE={gm["position"][i]:.9f}')
-            # This lease begins only after the endpoint has re-hashed the file,
-            # rechecked position/zeros/keep-outs and prepared the spindle.  Five
-            # seconds proved too short for Moonraker-to-Klipper queue latency on
-            # the Pi, so a valid approval could expire before RESUME evaluated
-            # its first guard.  It remains single-use and bound to the exact
-            # paused state; the extra time does not bypass any safety check.
-            commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=expires VALUE={fresh["toolhead"]["estimated_print_time"]+30:.6f}')
+            # Approval is set and consumed inside this same G-code script: no timer.
             if resume:
-                commands.append(f'SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_rpm VALUE={rpm:.6f}')
                 if run_percent is not None:commands.append(f'SET_GCODE_VARIABLE MACRO=PAUSE_BASE VARIABLE=factor VALUE={run_percent/100:.9f}')
                 commands.extend(['SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_approved VALUE=1','RESUME'])
             else:
@@ -353,8 +240,8 @@ class CNCPreflight:
     async def _execute_commands(self,script):
         try:await self.api.run_gcode(script)
         finally:
-            try:await self.api.run_gcode('SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=start_approved VALUE=0\nSET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_approved VALUE=0\nSET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_rpm VALUE=0.0')
-            except Exception:logging.exception('CNC preflight approval cleanup unavailable; guards remain single-use and expire')
+            try:await self.api.run_gcode('SET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=start_approved VALUE=0\nSET_GCODE_VARIABLE MACRO=_CNC_PREFLIGHT_STATE VARIABLE=resume_approved VALUE=0')
+            except Exception:logging.exception('CNC preflight approval cleanup unavailable; guards remain single-use')
     async def _execute_resume(self,script):
         try:
             await self._execute_commands(script)

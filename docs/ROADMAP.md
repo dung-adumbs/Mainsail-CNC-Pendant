@@ -13,7 +13,7 @@ The current preview includes metadata, the Mainsail viewer, background G-code sc
 Current source is a working reference snapshot, not a completed generic CNC distribution.
 # File/project workflow
 
-- Deployed review preview: automatic document/date groups, compact stage selection/reorder, single-tool confirmation and named shared manifests with file hashes. See PROJECTS.md. Strict combined G-code, speed preparation, logical project collections and legacy checksum-verified browse/restore are implemented. Stage completion tracking and reviewed unused-file archiving remain future work.
+- Removed December 2026: Pendant project grouping, stage reorder/combine and the travel optimizer. The Fusion add-in now joins tool stages into one job file on the PC, and post 0.15 writes final travel feeds.
 - Offer Archive unused Inbox files after saving a project, showing the exact files before moving anything. Never silently discard unselected files.
 - After confirmed successful job/bundle completion, offer Archive completed job. Move the project manifest and its files out of the active list; preserve hashes, tool order, originals/optimized provenance and dates. Provide archive browsing and Restore for rerun. Restoring does not restore machine homing or tool/work zeros and requires fresh verification. No completion prompt for a paused, failed or cancelled job; never move a file still in use.
 

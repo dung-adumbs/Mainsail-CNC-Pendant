@@ -319,12 +319,17 @@ class SpindleController:
             if age is not None and age >= self.settings.telemetry_pause_s:
                 reason = f"Spindle telemetry missing for {age:.1f} s"
         if temperature is not None and temperature >= self.settings.temperature_warning_c:
-            self.warning = (
-                f"ESC temperature {temperature:.0f} °C is approaching the "
-                f"{self.settings.maximum_temperature_c:.0f} °C pause threshold; spindle output is being maintained."
-            )
             if temperature >= self.settings.maximum_temperature_c:
+                self.warning = (
+                    f"ESC temperature {temperature:.0f} °C is at or above the "
+                    f"{self.settings.maximum_temperature_c:.0f} °C limit; pause requested, spindle output is being maintained."
+                )
                 reason = f"ESC temperature reached {temperature:.0f} °C"
+            else:
+                self.warning = (
+                    f"ESC temperature {temperature:.0f} °C is approaching the "
+                    f"{self.settings.maximum_temperature_c:.0f} °C pause threshold; spindle output is being maintained."
+                )
         if reason and not self.pause_sent:
             self.pause_reason = reason
             return reason

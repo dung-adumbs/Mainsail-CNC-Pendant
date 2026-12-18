@@ -29,11 +29,11 @@ the only supported spindle controller.
 
 **Installing with an AI assistant?** Start with [Install with ChatGPT or Codex](docs/CHATGPT-INSTALL-STARTER.md), then give it the detailed [AI implementation handoff](docs/AI-IMPLEMENTATION-HANDOFF.md). Both include ready-to-copy requests, compatibility checks, safety boundaries, testing and recovery requirements.
 
-**Posting from Fusion?** The [marked Klipper Fusion post and optional travel optimizer](docs/FUSION-TRAVEL.md) let you preview travel-feed changes, create a separate copy, then stage and verify it before Start.
+**Posting from Fusion?** The [Klipper Fusion post](docs/FUSION-TRAVEL.md) (0.15) writes final travel feeds straight from Fusion's own rapid/link labels and switches Klipper between cutting feed and the rapid override itself. There is no separate optimizer step.
 
 **Automatic PC uploads:** the optional [Windows CNC Outbox helper](pc-outbox/README.md) sends completed posts to a Pi Inbox, verifies checksums, and archives the PC originals. It starts at Windows sign-in, retries offline transfers, and only notifies when queued posts cannot reach the Pi.
 
-**Fusion posting command:** [CNC Outbox add-in](fusion-addin/README.md) identifies an assigned machine, reviews selected operations, splits ordered stages at tool changes, and posts with unique filenames. The reference installation has completed real Fusion-to-PC-to-Pi transfers; every other machine still requires its own setup and verification.
+**Fusion posting command:** [CNC Outbox add-in](fusion-addin/README.md) identifies an assigned machine, reviews selected operations, posts each tool stage (Fusion personal use allows one tool per program) and joins them on the PC into **one job file** with a spindle-off, at-clearance pause at every tool change.
 
 ## Watch it in use
 
@@ -103,13 +103,13 @@ The standard Mainsail dashboard stays available. Open `/cnc-pendant.html` direct
 
 [Android setup and build instructions](docs/ANDROID.md). The preview APK is supplied for individual testing, not through Google Play. Browser launch support uses an explicit app link; Android may ask you to choose the app.
 
-## Project review preview
+## One file per job
 
-Files now groups new posts by Fusion document/date, with compact stage review, reordering and named shared projects. Single-file groups have a single-tool confirmation. Files stay separate and Start still requires verification. See [project workflow and current limitations](docs/PROJECTS.md).
+The old Pendant project grouping, stage reordering, combining and travel-optimizing screens were removed in December 2026. The Fusion add-in now delivers a single runnable job to the Pi Inbox; stage it from Files and Start.
 
 ## Actual G-code verification
 
-Select a file for a quick metadata warning, then stage it for background scanning of its actual G-code. Start and Resume check current work offsets, machine bounds, file fingerprint and reviewed macro profile. Separate analysis files leave original G-code unchanged. Paused X/Y re-zeroing is blocked; a new tool Z zero requires re-verification. Tested G-code files with 9,220–224,482 moves scanned in about 1.5–40 seconds on the reference Pi. Unsupported commands fail closed.
+Select a file for a quick metadata warning, then stage it for background scanning of its actual G-code. Start and Resume check current work offsets, machine bounds, file fingerprint and the installed resume/tool-change hooks. Separate analysis files leave original G-code unchanged. Paused X/Y re-zeroing is blocked; a new tool Z zero requires re-verification. Tested G-code files with 9,220–224,482 moves scanned in about 1.5–40 seconds on the reference Pi. Unsupported commands fail closed.
 
 **The full system requires the Moonraker component and Klipper guards; the UI installer alone is insufficient.** See [full-system setup](docs/PREFLIGHT-SETUP.md). Travel verification does not establish fixture clearance.
 

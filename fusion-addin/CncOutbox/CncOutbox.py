@@ -7,7 +7,8 @@ import traceback
 import datetime
 import uuid
 import html
-from .batch import plan, filename as batch_filename, with_metadata, finite, checksum
+from .batch import plan, filename as batch_filename, job_filename, with_metadata, finite, checksum
+from .combine import combine
 from .naming import unique_name
 
 ROOT = pathlib.Path(__file__).parent
@@ -127,7 +128,7 @@ def perform(items, memo=''):
     for index, group in enumerate(groups, 1):
         review += '\n' + str(index) + '. T' + str(group['tool']['number']) + ' - ' + group['tool']['description'] + '\n'
         review += '\n'.join('   ' + row['name'] + (' [Fusion warning]' if row.get('warning') else '') for row in group['rows']) + '\n'
-    review += '\nPost ' + str(len(groups)) + ' file(s) to CNC Outbox? Files transfer automatically; no job starts. Suppressed operations are excluded. Review CAM/simulation separately.'
+    review += '\nPost ' + str(len(groups)) + ' tool stage(s) as one job file to CNC Outbox? It transfers automatically; no job starts. Suppressed operations are excluded. Review CAM/simulation separately.'
     # The native command dialog already reviews the exact selection and memo.
     app.log(review)
     # Complete and verify every native post in an unwatched folder before publication.
@@ -175,16 +176,23 @@ def perform(items, memo=''):
             expected = checksum(data)
             if checksum(path.read_bytes()) != expected:
                 raise RuntimeError('Draft checksum mismatch; no files published.')
-            prepared.append((path, expected))
+            prepared.append({'data': data, 'tool': group['tool'], 'setup': setup.name})
             manifest['files'].append({'stage': index, 'filename': path.name, 'sha256': expected, 'operations': details})
+        # Join the one-tool stages into a single job on the PC (tool-change pauses included).
+        joined = combine(prepared, {'id': batch_id, 'document': app.activeDocument.name, 'setup': setup.name, 'memo': memo})
+        job = staging / (job_filename(app.activeDocument.name, setup.name, [g['tool']['number'] for g in groups], batch_id) + '.gcode')
+        job.write_bytes(joined)
+        expected = checksum(joined)
+        if checksum(job.read_bytes()) != expected:
+            raise RuntimeError('Job checksum mismatch; nothing published.')
+        manifest['job'] = {'filename': job.name, 'sha256': expected, 'stages': len(groups)}
         manifest['state'] = 'prepared'
         record.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-        for path, expected in prepared:
-            # Exclusive creation prevents overwriting an existing Outbox entry.
-            with (outbox / path.name).open('xb') as target:
-                target.write(path.read_bytes())
-            if checksum((outbox / path.name).read_bytes()) != expected:
-                raise RuntimeError('Outbox checksum mismatch. Drafts preserved; review this incomplete batch.')
+        # Exclusive creation prevents overwriting an existing Outbox entry.
+        with (outbox / job.name).open('xb') as target:
+            target.write(joined)
+        if checksum((outbox / job.name).read_bytes()) != expected:
+            raise RuntimeError('Outbox checksum mismatch. Draft preserved; review it before retrying.')
         manifest['state'] = 'published'
         record.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     except Exception:
@@ -193,7 +201,7 @@ def perform(items, memo=''):
         raise
     finally:
         progress.hide()
-    ui.statusMessage = 'Posted ' + str(len(groups)) + ' ordered file(s) to CNC Outbox - transfer pending'
+    ui.statusMessage = 'Posted one job (' + str(len(groups)) + ' tool stage(s)) to CNC Outbox - transfer pending'
     app.log('CNC Outbox batch published: ' + batch_id)
 
 class Execute(adsk.core.CommandEventHandler):
@@ -225,7 +233,7 @@ class Created(adsk.core.CommandCreatedEventHandler):
                 ordered = [op for op in ops[0].parentSetup.allOperations if op.operationId in {o.operationId for o in ops} and not op.isSuppressed]
                 for op in ordered:
                     preview += '\nT' + str(parameter(op, 'tool_number', '?')) + ' · ' + op.name
-            preview += '\n\nEach tool change creates a stage. Transfer is automatic; no job starts.'
+            preview += '\n\nOne job file is posted; each tool change pauses for the next tool. Transfer is automatic; no job starts.'
             args.command.setDialogInitialSize(520, 460)
             args.command.setDialogMinimumSize(420, 320)
             args.command.okButtonText = 'Post to CNC Outbox'
@@ -273,7 +281,7 @@ def run(context):
     global definition, menu_handler
     app = adsk.core.Application.get()
     ui = app.userInterface
-    definition = ui.commandDefinitions.itemById(COMMAND) or ui.commandDefinitions.addButtonDefinition(COMMAND, 'Post to CNC Outbox', 'Post a setup or selected operations as ordered single-tool files, splitting at each tool change. Verified PC-to-Pi delivery.', str(ROOT / 'resources' / 'post'))
+    definition = ui.commandDefinitions.itemById(COMMAND) or ui.commandDefinitions.addButtonDefinition(COMMAND, 'Post to CNC Outbox', 'Post a setup or selected operations as one job file with a pause at each tool change. Verified PC-to-Pi delivery.', str(ROOT / 'resources' / 'post'))
     created = Created()
     definition.commandCreated.add(created)
     handlers.append(created)
