@@ -106,6 +106,18 @@ class SpindleWaitTimeoutTest(unittest.TestCase):
         bridge, gcmd, scripts, _ = self.run_timeout(True, {"state": "manual", "target_rpm": 16000, "stale": True})
         bridge.cmd_set(gcmd); self.assertEqual(scripts, [])
 
+    def test_full_throttle_with_stalled_shaft_is_not_accepted(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(False, {"state": "adjusting", "target_rpm": 16000, "stale": False, "actual_rpm": 0, "pwm_us": 2000, "maximum_pulse_us": 2000})
+        raw = []; gcmd.respond_raw = raw.append
+        bridge.cmd_set(gcmd)
+        self.assertEqual(scripts, ["PAUSE_BASE"]); self.assertFalse(any("Maximum spindle PWM" in m for m in raw))
+
+    def test_weak_battery_saturation_still_accepted(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(False, {"state": "adjusting", "target_rpm": 16000, "stale": False, "actual_rpm": 13000, "pwm_us": 2000, "maximum_pulse_us": 2000})
+        raw = []; gcmd.respond_raw = raw.append
+        bridge.cmd_set(gcmd)
+        self.assertEqual(scripts, []); self.assertTrue(any("Maximum spindle PWM" in m for m in raw))
+
     def test_timeout_during_resume_refuses(self):
         bridge, gcmd, scripts, Err = self.run_timeout(True)
         with self.assertRaises(Err):

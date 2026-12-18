@@ -83,6 +83,8 @@ class CNCSpindleWait:
                 and not status.get("stale")
                 and current is not None
                 and float(status.get("pwm_us", 0.0)) >= float(status.get("maximum_pulse_us", 2000.0)) - 0.5
+                # Full throttle with the shaft stalled or not turning is a failure.
+                and float(current) >= 0.5 * target
             )
             if saturated:
                 if saturated_since is None:
