@@ -82,3 +82,26 @@ console.log('PASS: CAM intent, explicit feeds, segmented markers, retract/XY/low
  const travel=output.findIndex(x=>x==='; CNC_MOVE: TRAVEL_XY');assert(output.slice(0,travel).reverse().find(x=>x.startsWith('CNC_SPINDLE_FEED_MODE'))==='CNC_SPINDLE_FEED_MODE CUT=0');
 }
 console.log('PASS: post-emitted feed mode switching.');
+
+{
+ // 0.16 field case (18 Dec 2026): Fusion stock top 13.9999999, retract height written as Z19.
+ // Level links at the plane must be travel, not cutting feed.
+ const {c,output}=context();c.getGlobalParameter=()=>14.0000001;c.emittedPosition={X:0,Y:0,Z:19};c.onLinear(20,0,19,2080);
+ assert(output.includes('; CNC_MOVE: TRAVEL_XY'));assert(output.filter(x=>x.startsWith('G1')).every(x=>x.endsWith('F3000.0')));
+}
+{
+ // Still strict: a link 0.01 mm under the plane keeps the cutting feed.
+ const {c,output}=context();c.getGlobalParameter=()=>14;c.emittedPosition={X:0,Y:0,Z:18.99};c.onLinear(20,0,18.99,2080);
+ assert(!output.includes('; CNC_MOVE: TRAVEL_XY'));assert(output.filter(x=>x.startsWith('G1')).every(x=>x.endsWith('F2080.0')));
+}
+{
+ // Rapid at the plane from onRapid is also travel.
+ const {c,output}=context();c.getGlobalParameter=()=>14.0000001;c.emittedPosition={X:0,Y:0,Z:19};c.onRapid(20,0,19);
+ assert(output.includes('; CNC_MOVE: TRAVEL_XY'));
+}
+{
+ // Pure Z up from stock top (float noise) to the plane is travel, with no zero-length split.
+ const {c,output}=context();c.getGlobalParameter=()=>14.0000001;c.emittedPosition={X:0,Y:0,Z:14};c.onLinear(0,0,19,500);
+ const moves=output.filter(x=>x.startsWith('G1'));assert.equal(moves.length,1);assert(moves[0].endsWith('F180.0'));
+}
+console.log('PASS: plane tolerance (0.16).');

@@ -14,7 +14,7 @@ package.__path__ = [str(PKG)]
 sys.modules['batch_fixture'] = package
 batch = importlib.import_module('batch_fixture.batch')
 
-STAGE='''; CNC_POST_VERSION: Mainsail-CNC-Pendant 0.15
+STAGE='''; CNC_POST_VERSION: Mainsail-CNC-Pendant 0.16
 ; CNC_TRAVEL_PLANE_WORK_Z_MM: 5.000
 G90
 G21

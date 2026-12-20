@@ -14,7 +14,7 @@ Resume therefore never needs to guess an RPM for a tool change.
 import json
 import re
 
-POST_VERSION = 'Mainsail-CNC-Pendant 0.15'
+POST_VERSION = 'Mainsail-CNC-Pendant 0.16'
 COMPLETION = ['M400', 'M5', 'RESPOND MSG="Job complete. Spindle stop commanded."', 'M117 Job complete - spindle stopped']
 G1 = re.compile(r'^G1(?:\s+[XYZF][-+]?(?:\d+(?:\.\d*)?|\.\d+))+\s*$')
 M3 = re.compile(r'^M3\s+S(\d+(?:\.\d+)?)\s*$')

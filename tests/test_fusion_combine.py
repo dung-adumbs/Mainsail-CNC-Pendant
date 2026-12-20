@@ -1,4 +1,4 @@
-"""Joined-job rules for the Fusion add-in, using real 0.15 post output."""
+"""Joined-job rules for the Fusion add-in, using real 0.16 post output."""
 import importlib, os, pathlib, subprocess, sys, tempfile, types, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 package = types.ModuleType('combine_fixture'); package.__path__ = [str(ROOT / 'fusion-addin/CncOutbox')]; sys.modules['combine_fixture'] = package
@@ -27,7 +27,7 @@ class CombineTests(unittest.TestCase):
         text = combine.combine(self.stages(1), {'document': 'Doc'}).decode()
         self.assertNotIn('CNC_TOOL_CHANGE', text); self.assertIn('M117 Job complete', text)
     def test_old_post_rejected(self):
-        old = self.stage.replace(b'Mainsail-CNC-Pendant 0.15', b'Mainsail-CNC-Pendant 0.14')
+        old = self.stage.replace(b'Mainsail-CNC-Pendant 0.16', b'Mainsail-CNC-Pendant 0.14')
         with self.assertRaisesRegex(ValueError, 'older post'):
             combine.combine([{'data': old, 'tool': {'number': 1}}], {})
     def test_not_retracted_rejected(self):
