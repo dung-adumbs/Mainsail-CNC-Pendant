@@ -42,8 +42,9 @@ class CNCSpindleWait:
             status = self._read()
             current = None if status is None else status.get("actual_rpm")
             fresh = status is not None and time.time() - float(status.get("updated", 0.0)) < 1.0
+            ours, effective = self._target_match(status, target)
             problem = None
-            if fresh and status.get("state") == "manual" and abs(float(status.get("target_rpm", 0.0)) - target) < 0.5:
+            if fresh and status.get("state") == "manual" and ours:
                 # External router: no feedback. During Resume the operator has just confirmed
                 # the router; while running, pause at once so the operator can set it.
                 if self.printer.lookup_object("pause_resume").is_paused:
@@ -59,32 +60,33 @@ class CNCSpindleWait:
             if problem:
                 self._fail(gcmd, problem)
                 return
+            # The controller holds programmed RPM x spindle override. Accept lock at
+            # that commanded speed, still within the same +/- tolerance.
             matching = (
-                status is not None
-                and time.time() - float(status.get("updated", 0.0)) < 1.0
-                and abs(float(status.get("target_rpm", 0.0)) - target) < 0.5
+                fresh
+                and ours
                 and status.get("state") == "running"
                 and not status.get("stale")
                 and current is not None
-                and abs(float(current) - target) <= self.tolerance
+                and abs(float(current) - effective) <= self.tolerance
             )
             if matching:
                 if stable_since is None:
                     stable_since = now
                 elif now - stable_since >= self.stable_seconds:
-                    gcmd.respond_info("Spindle locked at %.0f RPM for target %.0f RPM" % (float(current), target))
+                    gcmd.respond_info("Spindle locked at %.0f RPM for target %.0f RPM%s"
+                                      % (float(current), effective, self._override_note(target, effective)))
                     return
             else:
                 stable_since = None
             saturated = (
-                status is not None
-                and time.time() - float(status.get("updated", 0.0)) < 1.0
-                and abs(float(status.get("target_rpm", 0.0)) - target) < 0.5
+                fresh
+                and ours
                 and not status.get("stale")
                 and current is not None
                 and float(status.get("pwm_us", 0.0)) >= float(status.get("maximum_pulse_us", 2000.0)) - 0.5
                 # Full throttle with the shaft stalled or not turning is a failure.
-                and float(current) >= 0.5 * target
+                and float(current) >= 0.5 * effective
             )
             if saturated:
                 if saturated_since is None:
@@ -92,15 +94,42 @@ class CNCSpindleWait:
                 elif now - saturated_since >= self.stable_seconds:
                     gcmd.respond_raw(
                         "!! WARNING: Maximum spindle PWM reached; requested %.0f RPM, achieved %.0f RPM. "
-                        "Continuing at maximum available speed." % (target, float(current))
+                        "Continuing at maximum available speed." % (effective, float(current))
                     )
                     return
             else:
                 saturated_since = None
             if now - started >= self.timeout_seconds:
-                self._fail(gcmd, "Spindle did not reach %.0f RPM in %.0f s" % (target, self.timeout_seconds))
+                self._fail(gcmd, "Spindle did not reach %.0f RPM in %.0f s%s"
+                           % (effective, self.timeout_seconds, self._override_note(target, effective)))
                 return
             self.reactor.pause(now + 0.05)
+
+    @staticmethod
+    def _target_match(status, target):
+        """Return (request is the controller's current one, effective target RPM).
+
+        programmed_rpm is the G-code RPM before the operator spindle override;
+        target_rpm is what the controller actually holds. Older status files
+        without programmed_rpm fall back to the exact target comparison.
+        """
+        if status is None:
+            return False, target
+        try:
+            effective = float(status.get("target_rpm", 0.0))
+            programmed = status.get("programmed_rpm")
+            programmed = effective if programmed is None else float(programmed)
+        except (TypeError, ValueError):
+            return False, target
+        if abs(programmed - target) >= 0.5 or effective <= 0.0:
+            return False, target
+        return True, effective
+
+    @staticmethod
+    def _override_note(target, effective):
+        if abs(effective - target) < 0.5:
+            return ""
+        return " (programmed %.0f RPM x %.0f%% spindle override)" % (target, 100.0 * effective / target)
 
     def _fail(self, gcmd, problem):
         if self.printer.lookup_object("pause_resume").is_paused:

@@ -124,6 +124,41 @@ class SpindleWaitTimeoutTest(unittest.TestCase):
             bridge.cmd_set(gcmd)
         self.assertEqual(scripts, [])
 
+    # Field report 2026-12-19: with a 105% spindle override the controller held
+    # 15,750 RPM, but the barrier waited for exactly 15,000 and timed out on Resume.
+    def test_lock_at_override_adjusted_speed_is_accepted(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(True, {"state": "running", "programmed_rpm": 16000, "target_rpm": 16800, "spindle_override_percent": 105, "stale": False, "actual_rpm": 16790, "pwm_us": 1900, "maximum_pulse_us": 2000})
+        info = []; gcmd.respond_info = info.append
+        bridge.cmd_set(gcmd)
+        self.assertEqual(scripts, [])
+        self.assertTrue(info and "16790" in info[0] and "16800" in info[0] and "105%" in info[0])
+        self.assertLess(bridge.reactor.t, 5.0, "locks promptly, no 30 s timeout")
+
+    def test_programmed_speed_is_not_accepted_while_override_holds_higher(self):
+        # Shaft at the bare G-code RPM but the controller is commanding 16,800: not locked.
+        bridge, gcmd, scripts, Err = self.run_timeout(True, {"state": "running", "programmed_rpm": 16000, "target_rpm": 16800, "stale": False, "actual_rpm": 16000, "pwm_us": 1900, "maximum_pulse_us": 2000})
+        with self.assertRaises(Err) as caught:
+            bridge.cmd_set(gcmd)
+        self.assertIn("16800", str(caught.exception)); self.assertIn("override", str(caught.exception))
+
+    def test_status_from_a_different_request_is_not_accepted(self):
+        bridge, gcmd, scripts, Err = self.run_timeout(True, {"state": "running", "programmed_rpm": 12000, "target_rpm": 16000, "stale": False, "actual_rpm": 16000, "pwm_us": 1900, "maximum_pulse_us": 2000})
+        with self.assertRaises(Err):
+            bridge.cmd_set(gcmd)
+
+    def test_old_status_without_programmed_rpm_still_needs_exact_target(self):
+        bridge, gcmd, scripts, _ = self.run_timeout(True, {"state": "running", "target_rpm": 16000, "stale": False, "actual_rpm": 16050, "pwm_us": 1900, "maximum_pulse_us": 2000})
+        bridge.cmd_set(gcmd); self.assertEqual(scripts, [])
+        bridge, gcmd, scripts, Err = self.run_timeout(True, {"state": "running", "target_rpm": 16800, "stale": False, "actual_rpm": 16800, "pwm_us": 1900, "maximum_pulse_us": 2000})
+        with self.assertRaises(Err):
+            bridge.cmd_set(gcmd)
+
+    def test_saturation_uses_override_adjusted_target(self):
+        # 16,800 commanded at full throttle: 8,000 RPM is under half and must fail.
+        bridge, gcmd, scripts, Err = self.run_timeout(True, {"state": "adjusting", "programmed_rpm": 16000, "target_rpm": 16800, "stale": False, "actual_rpm": 8300, "pwm_us": 2000, "maximum_pulse_us": 2000})
+        with self.assertRaises(Err):
+            bridge.cmd_set(gcmd)
+
 
 if __name__ == "__main__":
     unittest.main()

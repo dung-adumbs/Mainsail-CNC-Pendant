@@ -881,6 +881,10 @@ class CNCSpindle:
             "updated": time.time(),
             "state": result["state"],
             "target_rpm": result["target_rpm"],
+            # G-code RPM before the operator spindle override; the Klipper barrier
+            # matches its request on this and waits for target_rpm (the held speed).
+            "programmed_rpm": self.controller.programmed_rpm,
+            "spindle_override_percent": self.controller.spindle_override_percent,
             "actual_rpm": result["actual_rpm"],
             "pwm_us": result["pwm_us"],
             "maximum_pulse_us": result["maximum_pulse_us"],

@@ -100,6 +100,21 @@ class PauseSpindleTest(unittest.TestCase):
             adapter._publish_wait_status()
             self.assertTrue(adapter.wait_status_path.is_file())
 
+    def test_wait_status_publishes_programmed_rpm_and_override(self):
+        import json
+        with tempfile.TemporaryDirectory() as root:
+            adapter = object.__new__(module.CNCSpindle)
+            adapter.controller = self.controller()
+            adapter.controller.programmed_rpm = 15000.0
+            adapter.controller.spindle_override_percent = 105.0
+            adapter.controller._update_target()
+            adapter.wait_status_path = Path(root) / "status.json"
+            adapter._publish_wait_status()
+            payload = json.loads(adapter.wait_status_path.read_text())
+            self.assertEqual(payload["programmed_rpm"], 15000.0)
+            self.assertEqual(payload["spindle_override_percent"], 105.0)
+            self.assertEqual(payload["target_rpm"], 15750.0)
+
     def endpoint_adapter(self, job_state="standby"):
         adapter = object.__new__(module.CNCSpindle)
         adapter.controller = self.controller()
