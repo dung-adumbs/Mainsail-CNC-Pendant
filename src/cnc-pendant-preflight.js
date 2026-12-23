@@ -104,13 +104,45 @@
  async function afterZero(){
   busy=true;render();try{await ensurePausedFile();const result=await api('verify','POST',{});state.verification=result;if(result.approved)return;const outOfBounds=placementExplanation(result,latest,true).length>0;const m=ui().modal(outOfBounds?'Job cannot proceed: tool offset out of bounds.':'Job cannot proceed: check tool Z');m.dialog.querySelector('.dialog-actions button').textContent='Back to jog / set tool Z';const lines=placementExplanation(result,latest,true);if(!lines.length)m.insert(el('p',result.reason||'Tool Z travel verification did not pass.'));for(const line of lines)m.insert(el('p',line));for(const v of [...(result.return_violations||[]),...(result.keepout_violations||[])])m.insert(el('p',v.message));if(state.state==='scanning')m.insert(el('p','File analysis is still running. Return to the jog screen and wait for verification.'));m.add('Verify again',async()=>{m.dialog.close();await afterZero();});}catch(error){const m=ui().modal('Tool Z needs attention');m.dialog.querySelector('.dialog-actions button').textContent='Back to jog / set tool Z';m.insert(el('p',error.message));}finally{busy=false;await refresh();}
  }
+ // Overrides a paused job continues with. Tool changes stop the spindle, which resets
+ // the overrides, so the values set here go to the NEXT tool's start; after an
+ // ordinary pause they replace the saved values. Above 100% needs a confirmation, and
+ // if the previous tool ran above 100% at a tool change, an explicit choice.
+ async function overrideBlock(m,toolChange){
+  let s=null;try{s=await ui().api('/machine/cnc_spindle/status');}catch(_){}
+  const box=el('fieldset',undefined,'cnc-resume-overrides');box.append(el('legend',toolChange?'Overrides for the next tool':'Overrides when the job continues'));m.insert(box);
+  if(!s||!s.continue_overrides){box.append(el('p','Override controls unavailable; the job continues with its saved values.'));return {ready:()=>true,onChange:()=>{},apply:async()=>{}};}
+  const chipMax=s.maximum_chip_load_override_percent||150,cont=s.continue_overrides,prev=Number(s.previous_chip_load_override_percent)||100,forced=toolChange&&prev>100;
+  const field=(label,value,max)=>{const row=el('label',label,'dialog-field'),input=el('input');input.type='number';input.min='20';input.max=String(max);input.step='1';input.value=String(Math.round(value));row.append(input);return {row,input};};
+  const rpm=field('RPM override (%)',cont.spindle_percent,120),feed=field('Feed per tooth (%)',forced?prev:cont.chip_percent,chipMax);
+  let choice=null;const radios=[];
+  if(forced){
+   box.append(el('p','The previous tool ran at '+Math.round(prev)+'% feed per tooth. Choose for the new tool:','cnc-attention-summary'));
+   for(const [value,label] of [['reset','Reset to 100% and continue'],['change','Set overrides for the new tool:']]){const line=el('label'),radio=el('input');radio.type='radio';radio.name='cnc-resume-override-choice';radio.value=value;radio.setAttribute('aria-label',label);line.append(radio,document.createTextNode(' '+label));box.append(line);radios.push(radio);}
+  }else box.append(el('p',toolChange?'The new tool starts at these values (100% unless you change them).':'Current values. Change them here before resuming if needed.'));
+  box.append(rpm.row,feed.row);
+  const confirm=el('label',undefined,'cnc-operation-confirm'),check=el('input');check.type='checkbox';confirm.append(check,document.createTextNode(' Confirm values above 100%'));box.append(confirm);
+  const read=()=>{if(forced&&choice==='reset')return {sp:100,ch:100};return {sp:Number(rpm.input.value),ch:Number(feed.input.value)};};
+  const paint=()=>{const disabled=forced&&choice!=='change';rpm.input.disabled=disabled;feed.input.disabled=disabled;const v=read();confirm.hidden=!(v.sp>100||v.ch>100);};
+  const listeners=[];const changed=()=>{paint();for(const fn of listeners)fn();};
+  for(const r of radios)r.addEventListener('change',()=>{choice=r.value;if(choice==='reset'){rpm.input.value='100';feed.input.value='100';}changed();});
+  for(const input of [rpm.input,feed.input,check])input.addEventListener('input',changed);check.addEventListener('change',changed);paint();
+  return {
+   ready:()=>{if(forced&&!choice)return false;const v=read();if(!(v.sp>=20&&v.sp<=120&&v.ch>=20&&v.ch<=chipMax))return false;return !(v.sp>100||v.ch>100)||check.checked;},
+   onChange:fn=>listeners.push(fn),
+   apply:async()=>{const v=read();if(forced&&!choice)throw Error('Choose: reset to 100% or set overrides for the new tool.');if(!(v.sp>=20&&v.sp<=120))throw Error('RPM override must be 20–120%.');if(!(v.ch>=20&&v.ch<=chipMax))throw Error('Feed per tooth must be 20–'+chipMax+'%.');if((v.sp>100||v.ch>100)&&!check.checked)throw Error('Confirm values above 100%.');
+    if(Math.abs(v.sp-cont.spindle_percent)<.01&&Math.abs(v.ch-cont.chip_percent)<.01)return;
+    await ui().api('/machine/cnc_spindle/override','POST',{spindle_percent:v.sp,chip_percent:v.ch,apply:'continue',confirm:v.ch>100?'HIGHER_CHIP_LOAD':''});}
+  };
+ }
  async function resume(){
   if(busy||isReturning()||resumeDialogOpen)return;busy=true;render();try{await ensurePausedFile();const result=await api('verify','POST',{});state.verification=result;if(!result.approved){await problemDialog();return;}
-   const captured=state.id,m=ui().modal('Resume job?');resumeDialogOpen=true;m.dialog.addEventListener('close',()=>{resumeDialogOpen=false;render();});m.dialog.querySelector('.dialog-actions button').textContent='Back';
+   const captured=state.id,m=ui().modal('Resume job?');resumeDialogOpen=true;m.dialog.addEventListener('close',()=>{resumeDialogOpen=false;render();});m.dialog.querySelector('.dialog-actions button').textContent='Exit to jog';
    const toolReview=toolInfo(m);
+   const overrides=await overrideBlock(m,!!toolReview.info?.toolChange);
    const details=el('pre',verificationText(result),'preflight-details');m.insert(details);
    m.insert(el('p','After an ordinary pause, the spindle restarts and reaches usable RPM before the machine returns. At a tool change, the machine returns at clearance height with the spindle off; the program then starts the spindle and waits for RPM before any cutting.','cnc-attention-summary'));
-   const resumeButton=m.add('Tool verified — proceed',async()=>{if(!toolReview?.checked())throw Error('Verify the fitted tool, tool Z, spindle mode, RPM and feed per tooth.');const special=toolReview.info?toolReview.info.toolCheck:{kind:'Unknown tool',details:['Tool details are unavailable. Check the posted setup sheet.']};if(special&&!(await confirmSpecialTool(special,m,'resume')))return;m.dialog.close();busy=true;resumePending=true;render();try{const accepted=await api('resume','POST',{stage_id:captured});if(accepted.operation)state.operation=accepted.operation;document.dispatchEvent(new CustomEvent('cnc-pendant-status',{detail:latest}));}catch(error){
+   const resumeButton=m.add('Tool verified — proceed',async()=>{if(!toolReview?.checked())throw Error('Verify the fitted tool, tool Z, spindle mode, RPM and feed per tooth.');const special=toolReview.info?toolReview.info.toolCheck:{kind:'Unknown tool',details:['Tool details are unavailable. Check the posted setup sheet.']};if(special&&!(await confirmSpecialTool(special,m,'resume')))return;await overrides.apply();m.dialog.close();busy=true;resumePending=true;render();try{const accepted=await api('resume','POST',{stage_id:captured});if(accepted.operation)state.operation=accepted.operation;document.dispatchEvent(new CustomEvent('cnc-pendant-status',{detail:latest}));}catch(error){
      await refresh();let actual;try{actual=(await ui().api('/printer/objects/query?pause_resume&print_stats&virtual_sdcard')).status;}catch(_){}
      if(actual?.print_stats?.state==='printing'&&!actual?.pause_resume?.is_paused){resumePending=false;}
      else if(state.operation?.state!=='returning'){
@@ -120,7 +152,7 @@
        if(!timeout)resumePending=false;
        const failure=ui().modal(timeout?'Resume status uncertain':'Resume blocked');failure.insert(el('p',timeout?'The connection response was lost. The machine may still be returning. Watch the machine; do not send another Resume. The pendant will check its state.':error.message));
      }
-    }finally{busy=false;await refresh();}});const unlock=()=>{resumeButton.disabled=!toolReview?.checked();};toolReview?.onChange(unlock);unlock();ui().reviewTabs(m,[details],'Overview',{toggle:true});
+    }finally{busy=false;await refresh();}});const unlock=()=>{resumeButton.disabled=!toolReview?.checked()||!overrides.ready();};toolReview?.onChange(unlock);overrides.onChange(unlock);unlock();ui().reviewTabs(m,[details],'Overview',{toggle:true});
   }catch(error){const m=ui().modal('Resume blocked');m.insert(el('p',error.message));}finally{busy=false;render();}
  }
  function confirmUnchangedZero(info,parent){return new Promise(resolve=>{const step=ui().inlineStep(parent,'Check tool Z offset');let settled=false;const finish=value=>{if(settled)return;settled=true;parent.dialog.removeEventListener('close',closed);step.finish();resolve(value);};const closed=()=>finish(false);parent.dialog.addEventListener('close',closed,{once:true});step.insert(el('p',info.toolZeroChanged===false?'Tool Z offset has not changed from the previous tool.':'Pendant cannot confirm that the tool Z offset changed from the previous tool.','cnc-attention-summary'));step.insert(el('p',info.tool));step.insert(el('p','Set the fitted tool Z, or confirm that keeping the same zero is intentional.'));step.add('Jog / set tool Z',()=>finish(false));step.add('Confirm unchanged Z and resume',()=>finish(true));});}

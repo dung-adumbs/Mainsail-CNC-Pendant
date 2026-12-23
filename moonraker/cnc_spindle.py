@@ -31,6 +31,12 @@ def crc8(data: bytes) -> int:
     return crc
 
 
+# Operator overrides. Feed per tooth may go to 150% on any tool (23 Dec 2026, by
+# request); RPM override stays 20-120%. The Klipper feed macro clamps at the same 150%.
+MAX_CHIP_LOAD_OVERRIDE_PERCENT = 150.0
+MAX_SPINDLE_OVERRIDE_PERCENT = 120.0
+MAX_FEED_PERCENT = 150.0
+
 @dataclass(frozen=True)
 class TelemetryFrame:
     temperature_c: float
@@ -258,6 +264,13 @@ class SpindleController:
         self.resume_programmed_rpm = 0.0
         self.resume_spindle_override_percent = 100.0
         self.resume_chip_load_override_percent = 100.0
+        # Overrides chosen during a tool-change pause for the NEXT spindle start
+        # (a tool change stops the spindle, which otherwise resets them to 100%).
+        self.next_start_spindle_override_percent: Optional[float] = None
+        self.next_start_chip_load_override_percent: Optional[float] = None
+        # What the previous tool ran at, shown in the tool-change Resume dialog.
+        self.previous_spindle_override_percent = 100.0
+        self.previous_chip_load_override_percent = 100.0
         self.restart_required = False
         self.direct_pwm_us: Optional[float] = None
         self.warning: Optional[str] = None
@@ -328,6 +341,11 @@ class SpindleController:
             self.resume_chip_load_override_percent = self.chip_load_override_percent
             self.restart_required = True
         elif not preserve_resume:
+            if self.programmed_rpm > 0:
+                self.previous_spindle_override_percent = self.spindle_override_percent
+                self.previous_chip_load_override_percent = self.chip_load_override_percent
+            self.next_start_spindle_override_percent = None
+            self.next_start_chip_load_override_percent = None
             self.resume_programmed_rpm = 0.0
             self.resume_spindle_override_percent = 100.0
             self.resume_chip_load_override_percent = 100.0
@@ -465,11 +483,40 @@ class SpindleController:
         requested = self.programmed_rpm * self.spindle_override_percent / 100.0
         self.target_rpm = min(self.settings.maximum_rpm, max(self.settings.minimum_rpm, requested))
 
+    @staticmethod
+    def _validate_overrides(spindle_percent: float, chip_percent: float) -> None:
+        if not math.isfinite(spindle_percent) or not 20.0 <= spindle_percent <= MAX_SPINDLE_OVERRIDE_PERCENT:
+            raise ValueError("Spindle override must be 20-%.0f%%." % MAX_SPINDLE_OVERRIDE_PERCENT)
+        if not math.isfinite(chip_percent) or not 20.0 <= chip_percent <= MAX_CHIP_LOAD_OVERRIDE_PERCENT:
+            raise ValueError("Chip-load override must be 20-%.0f%%." % MAX_CHIP_LOAD_OVERRIDE_PERCENT)
+
+    def continue_overrides(self) -> dict:
+        """The overrides that will apply when a paused job continues, and where they live."""
+        if self.restart_required:
+            return {"source": "restore", "spindle_percent": self.resume_spindle_override_percent,
+                    "chip_percent": self.resume_chip_load_override_percent}
+        if self.programmed_rpm > 0:
+            return {"source": "running", "spindle_percent": self.spindle_override_percent,
+                    "chip_percent": self.chip_load_override_percent}
+        return {"source": "next_start",
+                "spindle_percent": self.next_start_spindle_override_percent if self.next_start_spindle_override_percent is not None else 100.0,
+                "chip_percent": self.next_start_chip_load_override_percent if self.next_start_chip_load_override_percent is not None else 100.0}
+
+    def set_continue_overrides(self, spindle_percent: float, chip_percent: float) -> None:
+        """Set the overrides a paused job continues with: restored after an ordinary
+        pause, live if the spindle is still turning, or for the next tool's start."""
+        self._validate_overrides(spindle_percent, chip_percent)
+        if self.restart_required:
+            self.resume_spindle_override_percent = spindle_percent
+            self.resume_chip_load_override_percent = chip_percent
+        elif self.programmed_rpm > 0:
+            self.set_overrides(spindle_percent, chip_percent)
+        else:
+            self.next_start_spindle_override_percent = spindle_percent
+            self.next_start_chip_load_override_percent = chip_percent
+
     def set_overrides(self, spindle_percent: float, chip_percent: float) -> None:
-        if not math.isfinite(spindle_percent) or not 20.0 <= spindle_percent <= 120.0:
-            raise ValueError("Spindle override must be 20-120%.")
-        if not math.isfinite(chip_percent) or not 20.0 <= chip_percent <= 120.0:
-            raise ValueError("Chip-load override must be 20-120%.")
+        self._validate_overrides(spindle_percent, chip_percent)
         self.spindle_override_percent = spindle_percent
         self.chip_load_override_percent = chip_percent
         if self.programmed_rpm > 0:
@@ -489,8 +536,12 @@ class SpindleController:
             self.chip_load_override_percent = self.resume_chip_load_override_percent
             self.restart_required = False
         elif not already_active:
-            self.spindle_override_percent = 100.0
-            self.chip_load_override_percent = 100.0
+            self.spindle_override_percent = (self.next_start_spindle_override_percent
+                                             if self.next_start_spindle_override_percent is not None else 100.0)
+            self.chip_load_override_percent = (self.next_start_chip_load_override_percent
+                                               if self.next_start_chip_load_override_percent is not None else 100.0)
+        self.next_start_spindle_override_percent = None
+        self.next_start_chip_load_override_percent = None
         self.programmed_rpm = target_rpm
         self._update_target()
         self.direct_pwm_us = None
@@ -567,7 +618,7 @@ class SpindleController:
         elif self.programmed_rpm > 0 and frame and not self.telemetry_stale():
             ratio = max(0.0, frame.shaft_rpm / self.programmed_rpm * 100.0)
             target_ratio = max(0.0, frame.shaft_rpm / self.target_rpm * 100.0)
-            feed_percent = min(120.0, max(
+            feed_percent = min(MAX_FEED_PERCENT, max(
                 self.settings.minimum_feed_percent,
                 ratio * self.chip_load_override_percent / 100.0,
             ))
@@ -594,6 +645,11 @@ class SpindleController:
             "rpm_target_achievement_percent": target_ratio,
             "spindle_override_percent": self.spindle_override_percent,
             "chip_load_override_percent": self.chip_load_override_percent,
+            "continue_overrides": self.continue_overrides(),
+            "previous_spindle_override_percent": self.previous_spindle_override_percent,
+            "previous_chip_load_override_percent": self.previous_chip_load_override_percent,
+            "maximum_chip_load_override_percent": MAX_CHIP_LOAD_OVERRIDE_PERCENT,
+            "maximum_spindle_override_percent": MAX_SPINDLE_OVERRIDE_PERCENT,
             "restart_required": self.restart_required,
             "resume_programmed_rpm": self.resume_programmed_rpm,
             "cut_feed_percent": feed_percent,
@@ -970,7 +1026,10 @@ class CNCSpindle:
                 chip = float(request.get_str("chip_percent", str(self.controller.chip_load_override_percent)))
                 if chip > 100.0 and request.get_str("confirm", "") != "HIGHER_CHIP_LOAD":
                     raise self.server.error("confirm=HIGHER_CHIP_LOAD is required above 100% chip load", 400)
-                self.controller.set_overrides(spindle, chip)
+                if request.get_str("apply", "now") == "continue":
+                    self.controller.set_continue_overrides(spindle, chip)
+                else:
+                    self.controller.set_overrides(spindle, chip)
             except ValueError as error:
                 raise self.server.error(str(error), 400) from error
             return await self._status(request)

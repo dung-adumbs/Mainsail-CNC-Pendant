@@ -73,15 +73,66 @@ class PauseSpindleTest(unittest.TestCase):
         self.assertFalse(ctl.restart_required)
         self.assertEqual(ctl.resume_programmed_rpm, 0)
 
-    def test_operator_override_range_is_twenty_to_one_twenty(self):
+    def test_operator_override_ranges(self):
+        # Feed per tooth 20-150% on any tool (23 Dec 2026); RPM override 20-120%.
         ctl = self.controller()
         ctl.start_rpm(12000)
-        ctl.set_overrides(20, 120)
+        ctl.set_overrides(20, 150)
         self.assertEqual(ctl.target_rpm, 2700)
         with self.assertRaises(ValueError):
             ctl.set_overrides(19, 100)
         with self.assertRaises(ValueError):
-            ctl.set_overrides(100, 121)
+            ctl.set_overrides(100, 151)
+        with self.assertRaises(ValueError):
+            ctl.set_overrides(121, 100)
+
+    def test_cut_feed_clamps_at_150(self):
+        ctl = self.controller()
+        ctl.start_rpm(12000)
+        ctl.set_overrides(120, 150)
+        ctl.latest = module.TelemetryFrame(35, 24, 0, 0, 28800, 14400.0)  # shaft at 120% of programmed
+        ctl.last_frame_monotonic = module.time.monotonic()
+        self.assertEqual(ctl.status()["cut_feed_percent"], 150.0)
+
+    def test_tool_change_overrides_apply_to_next_tool_only(self):
+        ctl = self.controller()
+        ctl.start_rpm(12000)
+        ctl.set_overrides(100, 140)
+        ctl.force_stop("M5 at tool change")                  # tool change stops the spindle
+        self.assertEqual(ctl.previous_chip_load_override_percent, 140)
+        self.assertEqual(ctl.continue_overrides(), {"source": "next_start", "spindle_percent": 100.0, "chip_percent": 100.0})
+        ctl.set_continue_overrides(100, 125)                 # chosen in the Resume dialog
+        self.assertEqual(ctl.status()["continue_overrides"]["chip_percent"], 125)
+        ctl.start_rpm(15000)                                 # next stage M3
+        self.assertEqual(ctl.chip_load_override_percent, 125)
+        ctl.force_stop("M5 at next tool change")
+        ctl.start_rpm(15000)                                 # nothing chosen: back to 100%
+        self.assertEqual(ctl.chip_load_override_percent, 100)
+
+    def test_cancel_clears_a_pending_next_tool_override(self):
+        ctl = self.controller()
+        ctl.set_continue_overrides(110, 130)
+        ctl.force_stop("cancel")
+        ctl.start_rpm(15000)
+        self.assertEqual((ctl.spindle_override_percent, ctl.chip_load_override_percent), (100, 100))
+
+    def test_ordinary_pause_change_survives_restore(self):
+        # Previously the saved values overwrote a change made during the pause.
+        ctl = self.controller()
+        ctl.start_rpm(12000)
+        ctl.set_overrides(105, 110)
+        ctl.force_stop("pause", preserve_resume=True)
+        self.assertEqual(ctl.continue_overrides()["source"], "restore")
+        ctl.set_continue_overrides(100, 135)
+        ctl.start_rpm(12000)
+        self.assertEqual((ctl.spindle_override_percent, ctl.chip_load_override_percent), (100, 135))
+
+    def test_running_pause_change_applies_live(self):
+        ctl = self.controller()
+        ctl.start_rpm(12000)
+        ctl.set_continue_overrides(110, 120)
+        self.assertEqual(ctl.continue_overrides()["source"], "running")
+        self.assertEqual(ctl.target_rpm, 13200)
 
     def test_manual_spindle_records_target_without_energizing_pwm(self):
         ctl = self.controller()
