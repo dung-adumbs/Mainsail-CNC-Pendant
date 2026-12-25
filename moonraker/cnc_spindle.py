@@ -1170,6 +1170,10 @@ class CNCSpindle:
         os.replace(temporary, self.wait_status_path)
 
     async def _start(self, request) -> dict:
+        """Manual spindle start/set (Pendant, no job). Jobs use M3 and the RPM override."""
+        await self._refresh_klippy_context()
+        if self.klippy_context.get("job_state") in ("printing", "paused"):
+            raise self.server.error("During a job, change spindle speed with the RPM override.", 409)
         async with self.lock:
             try:
                 target = float(request.get_str("target_rpm"))

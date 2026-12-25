@@ -132,7 +132,7 @@ function pauseHere(message, retainCoordinates) {
 }
 function rpmCommand(rpm, reason) {
   var requested=Number(rpm);
-  if (!(requested >= 3000) || requested > 20700 || !isFinite(requested)) { error("Requested shaft RPM must be 3000..20700."); return; }
+  if (!(requested >= 3000) || requested > 21500 || !isFinite(requested)) { error("Requested shaft RPM must be 3000..21500 (Pi limit 22500 leaves 1000 for override)."); return; }
   var previous=(lastRPM > 0 && isFinite(lastRPM)) ? String(Number(lastRPM)) : "null";
   comment('CNC_RPM_CHANGE_V1: {"from":'+previous+',"to":'+String(requested)+',"reason":"'+reason+'"}');
   block("M3", "S"+Math.round(requested));

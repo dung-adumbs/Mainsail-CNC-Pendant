@@ -30,7 +30,7 @@ class CNCSpindleWait:
             return None
 
     def cmd_set(self, gcmd):
-        target = gcmd.get_float("TARGET", minval=3000.0, maxval=20700.0)
+        target = gcmd.get_float("TARGET", minval=3000.0, maxval=22500.0)
         self.printer.lookup_object("toolhead").wait_moves()
         requested_at = time.time()
         self._remote("cnc_spindle_start_rpm", target_rpm=target)

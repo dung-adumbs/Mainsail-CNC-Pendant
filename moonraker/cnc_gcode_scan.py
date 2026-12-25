@@ -185,7 +185,7 @@ def scan_file(path,progress=None):
                     allowed={'S'} if number in [3,220] else set()
                     if set(params)-allowed:model.issue(model.lines,'Unsupported M parameter')
                     if number==3:
-                        if 'S' not in params or params['S']<3000 or params['S']>20700:model.issue(model.lines,'M3 shaft RPM must be 3000..20700')
+                        if 'S' not in params or params['S']<3000 or params['S']>22500:model.issue(model.lines,'M3 shaft RPM must be 3000..22500')
                         elif model.sections[section]['first_rpm'] is None:model.sections[section]['first_rpm']=params['S']
                     if number==220 and ('S' not in params or params['S']<=0):model.issue(model.lines,'Invalid M220 speed')
                 else:model.issue(model.lines,'Unsupported M'+str(number))
