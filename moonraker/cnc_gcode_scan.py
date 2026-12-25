@@ -60,6 +60,7 @@ class Model:
     uses_arcs: bool=False
     loops: list=field(default_factory=list)
     runtime_macros: list=field(default_factory=list)
+    tool_changes: int=0
     offsets: array=field(default_factory=lambda:array('Q'))
     coords: array=field(default_factory=lambda:array('d'))
     masks: array=field(default_factory=lambda:array('B'))
@@ -68,15 +69,6 @@ class Model:
         self.offsets.append(offset);self.coords.extend(position);self.masks.append(mask);self.section_ids.append(section)
     def issue(self,line,message):
         if len(self.issues)<50 and not any(x['message']==message for x in self.issues):self.issues.append({'line':line,'message':message})
-    def planned_pause_rpm(self,position):
-        """Return the programmed RPM only at an actual file PAUSE_BASE boundary."""
-        if not isinstance(position,(int,float)) or not math.isfinite(position):return None
-        for section in self.sections:
-            pause=section.get('pause_start')
-            if section.get('tool_marker') and pause is not None and pause<=position<=section['start']:
-                rpm=section.get('first_rpm')
-                return float(rpm) if isinstance(rpm,(int,float)) and 3000<=rpm<=20700 else None
-        return None
     def remaining_bounds(self,initial_work,position=0,tool_section=True,anchor_work=None):
         # A loop still has future moves before the current file pointer.
         for loop in self.loops:
@@ -160,6 +152,10 @@ def scan_file(path,progress=None):
                 tool=re.search(r'Tool:\s*(.*?)(?:Check work zero|Router|[\"]|$)',line,re.I)
                 if tool:label=tool[1].strip(' .')[:180] or label
                 continue
+            if first=='CNC_TOOL_CHANGE':
+                # Joined-job tool change (PC add-in): stops the spindle and pauses at clearance.
+                if not re.fullmatch(r'CNC_TOOL_CHANGE\s+STAGE=\d+\s+TOOL=\d+\s+CLEARANCE='+NUMBER,line,re.I):model.issue(model.lines,'Unsupported parameters on CNC_TOOL_CHANGE')
+                model.tool_changes+=1;first='PAUSE_BASE';line='PAUSE_BASE'
             if first=='PAUSE_BASE':
                 if line.upper()!='PAUSE_BASE':model.issue(model.lines,'Parameters on PAUSE_BASE are unsupported')
                 if loop_stack:model.issue(model.lines,'Pause/tool change inside a loop is unsupported')
@@ -189,7 +185,7 @@ def scan_file(path,progress=None):
                     allowed={'S'} if number in [3,220] else set()
                     if set(params)-allowed:model.issue(model.lines,'Unsupported M parameter')
                     if number==3:
-                        if 'S' not in params or params['S']<3000 or params['S']>20700:model.issue(model.lines,'M3 shaft RPM must be 3000..20700')
+                        if 'S' not in params or params['S']<3000 or params['S']>22500:model.issue(model.lines,'M3 shaft RPM must be 3000..22500')
                         elif model.sections[section]['first_rpm'] is None:model.sections[section]['first_rpm']=params['S']
                     if number==220 and ('S' not in params or params['S']<=0):model.issue(model.lines,'Invalid M220 speed')
                 else:model.issue(model.lines,'Unsupported M'+str(number))
@@ -280,38 +276,3 @@ def keepout_interferences(bounds,offset,blocks,return_points=()):
     return result
 
 
-def reuse_speed_only_analysis(source,target,model):
-    """Reuse immutable geometry only for byte-position-preserving M220 edits."""
-    from dataclasses import replace
-    source=Path(source);target=Path(target);before=source.stat();after_before=target.stat()
-    if before.st_size!=after_before.st_size:return None
-    old_hash=hashlib.sha256();new_hash=hashlib.sha256();header=bytearray();count=0
-    # Stream both files.  Splitting million-line relief programs into two
-    # complete Python line lists can exhaust a 512 MiB controller even though
-    # the compact motion model itself fits comfortably.
-    with source.open('rb') as left,target.open('rb') as right:
-        while True:
-            a=left.readline();b=right.readline()
-            if not a and not b:break
-            if not a or not b or len(a)!=len(b):return None
-            old_hash.update(a);new_hash.update(b)
-            if len(header)<262144:header.extend(a[:262144-len(header)])
-            original=a.rstrip(b'\r\n');changed=b.rstrip(b'\r\n')
-            if a[len(original):]!=b[len(changed):]:return None
-            match=re.fullmatch(rb'M220[ \t]+S([\d.]+)[ \t]*',original)
-            if match:
-                count+=1
-                if count==1:
-                    rate=re.fullmatch(rb'M220[ \t]+S([\d.]+)[ \t]*',changed)
-                    if not rate or not 1<=float(rate[1])<=300:return None
-                elif float(match[1])!=100 or changed!=b'; reset'.ljust(len(original),b' '):return None
-            elif a!=b:return None
-    if old_hash.hexdigest()!=model.sha256:return None
-    if b'; CNC_ROLLUP_VERSION: 1' not in header:return None
-    if not count:return None
-    final=source.stat();end=target.stat()
-    if (before.st_size,before.st_mtime_ns,before.st_ino)!=(final.st_size,final.st_mtime_ns,final.st_ino):return None
-    if (after_before.st_size,after_before.st_mtime_ns,after_before.st_ino)!=(end.st_size,end.st_mtime_ns,end.st_ino):return None
-    digest,body=fingerprints(target)
-    if digest!=new_hash.hexdigest():return None
-    return replace(model,filename=target.name,sha256=digest,body_sha256=body,size=end.st_size,modified_ns=end.st_mtime_ns,seconds=0.)

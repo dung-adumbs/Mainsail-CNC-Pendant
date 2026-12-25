@@ -1,0 +1,2 @@
+
+.cnc-battery-reminder{position:sticky;top:0;z-index:50;display:flex;gap:10px;align-items:center;justify-content:space-between;background:#a51f28;color:#fff;font-weight:700;padding:10px 12px;animation:cnc-battery-pulse 1.2s ease-in-out infinite}.cnc-battery-reminder[hidden]{display:none}.cnc-battery-reminder button{min-height:44px;background:#fff;color:#a51f28;font-weight:800;border-radius:6px;padding:0 14px;white-space:nowrap}@keyframes cnc-battery-pulse{50%{background:#d1323d}}

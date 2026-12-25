@@ -46,14 +46,11 @@ class ScanTests(unittest.TestCase):
   self.assertFalse(m.issues)
   for text in ['M3','M3 S2999','M3 S20701','M3 S12000 P1','M5 S0','M4 S12000']:
    self.assertTrue(self.scan(text+'\n').issues,text)
- def test_planned_pause_rpm_is_bound_to_exact_pause_boundary(self):
-  text='G90\nPAUSE_BASE\nM3 S15000\nG1 X1\nM5\nPAUSE_BASE\nM3 S16000\nG1 X2\n'
-  m=self.scan(text);self.assertFalse(m.issues)
-  first=m.sections[1]['pause_start'];first_after=m.sections[1]['start']
-  second=m.sections[2]['pause_start'];second_after=m.sections[2]['start']
-  self.assertEqual(m.planned_pause_rpm(first),15000);self.assertEqual(m.planned_pause_rpm(first_after),15000)
-  self.assertEqual(m.planned_pause_rpm(second),16000);self.assertEqual(m.planned_pause_rpm(second_after),16000)
-  self.assertIsNone(m.planned_pause_rpm(m.sections[1]['start']+1))
+ def test_tool_change_macro_creates_section(self):
+  text='G90\nM3 S15000\nG1 X1 Z10\nM5\n; CNC_TOOL_BEGIN Stage 2 T11 Ball\nCNC_TOOL_CHANGE STAGE=2 TOOL=11 CLEARANCE=5.000\nM3 S16000\nG1 X2 Z-1\n'
+  m=self.scan(text);self.assertFalse(m.issues);self.assertEqual(m.tool_changes,1);self.assertEqual(len(m.sections),2);self.assertIn('T11',m.sections[1]['label'])
+  bad=self.scan('G90\nCNC_TOOL_CHANGE STAGE=2 TOOL=11\n');self.assertTrue(any('CNC_TOOL_CHANGE' in x['message'] for x in bad.issues))
+  inject=self.scan('G90\nCNC_TOOL_CHANGE STAGE=2 TOOL=11 CLEARANCE=5 X=1\n');self.assertTrue(inject.issues)
  def test_hash_and_sidecar_fingerprint(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)/'f.gcode';body=b'G90\nG1 X1\n';p.write_bytes(body);m=scan_file(p);self.assertEqual(m.sha256,hashlib.sha256(body).hexdigest());p.write_bytes(body+b'; changed\n');self.assertNotEqual(fingerprints(p)[0],m.sha256)
