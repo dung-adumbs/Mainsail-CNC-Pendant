@@ -3,6 +3,8 @@
 #  * The new AM32 ESC runs in 3D (bidirectional) mode with servo range 750 / 1500 / 2260 us.
 #    Moonraker [cnc_spindle]: stop/arm = 1500 us (neutral), forward 1520-2260 us, start pulse
 #    1633 us. The PWM clamp never goes below 1500 us, so the Pi can never command reverse.
+#  * pulse_scale 1.0: the new ESC measures true microseconds. With the old 0.899 scale the
+#    Pi's "1500" reached the ESC as about 1350 us (measured: ESC neutral at Pi 1677 us).
 #  * Includes the 23 Dec override update that refused to install (line-ending mismatch on
 #    cnc-operation.js): feed per tooth 20-150% on every tool, overrides in every pause dialog.
 # Run with sudo. Refuses unless idle and stopped; backs up; on any failure it switches the
@@ -86,7 +88,7 @@ python3 - "$CFG/moonraker.conf" <<'PY' || rollback "could not edit moonraker.con
 import pathlib, re, sys
 path = pathlib.Path(sys.argv[1]); lines = path.read_text().split('\n')
 values = {'bidirectional': 'true', 'stop_us': '1500', 'minimum_run_us': '1520',
-          'startup_us': '1633', 'maximum_run_us': '2260'}
+          'startup_us': '1633', 'maximum_run_us': '2260', 'pulse_scale': '1.0'}
 start = lines.index('[cnc_spindle]'); end = start + 1
 while end < len(lines) and not lines[end].startswith('['): end += 1
 section = [l for l in lines[start + 1:end] if re.split(r'\s*[:=]', l.strip(), maxsplit=1)[0] not in values]
@@ -115,6 +117,7 @@ sp = get('/machine/cnc_spindle/status')
 if abs(float(sp.get('pwm_us') or 0) - 1500) > 0.5: problems.append(f"PWM is {sp.get('pwm_us')} us, not 1500")
 if float(sp.get('stop_pulse_us') or 0) != 1500 or not sp.get('esc_bidirectional'): problems.append('controller is not in 3D mode')
 if float(sp.get('maximum_pulse_us') or 0) != 2260: problems.append('maximum pulse is not 2260 us')
+if abs(int(sp.get('pwm_duty_ns') or 0) - 1500000) > 500: problems.append(f"PWM duty is {sp.get('pwm_duty_ns')} ns, not 1500000 (pulse_scale not 1.0)")
 if float(sp.get('target_rpm') or 0) != 0: problems.append('spindle target not zero')
 if sp.get('state') in (None, 'fault'): problems.append('spindle controller state ' + str(sp.get('state')))
 if float(sp.get('maximum_chip_load_override_percent') or 0) != 150.0: problems.append('150% feed limit missing')
