@@ -105,6 +105,9 @@ class Settings:
     # AM32 "3D mode": stop_us is the ESC neutral (about 1500). The PWM clamp never goes
     # below stop_us, so the Pi can never command reverse.
     bidirectional: bool = False
+    # Reverse is a separate, deliberate bench action (never G-code). 0 = disabled.
+    reverse_min_us: float = 0.0
+    reverse_max_s: float = 10.0
 
     @property
     def forward_span_us(self) -> float:
@@ -138,6 +141,8 @@ class Settings:
             feed_update_interval_s=float(config.get("feed_update_interval_s", "0.5")),
             minimum_feed_percent=float(config.get("minimum_feed_percent", "10")),
             bidirectional=str(config.get("bidirectional", "false")).strip().lower() in ("1", "true", "yes", "on"),
+            reverse_min_us=float(config.get("reverse_min_us", "0")),
+            reverse_max_s=float(config.get("reverse_max_s", "10")),
         )
         settings.validate()
         return settings
@@ -166,6 +171,21 @@ class Settings:
                 raise ValueError("bidirectional ESC: minimum_run_us must clear neutral by at least 10 us")
         elif self.stop_us > 1100:
             raise ValueError("stop_us above 1100 us needs bidirectional = true (AM32 3D mode)")
+        if self.reverse_min_us:
+            if not self.bidirectional:
+                raise ValueError("reverse_min_us needs bidirectional = true")
+            if not 700 <= self.reverse_min_us <= self.stop_us - 40:
+                raise ValueError("reverse_min_us must be 700 us to 40 us below stop_us")
+            if not 0 < self.reverse_max_s <= 60:
+                raise ValueError("reverse_max_s must be within 0-60 s")
+
+    @property
+    def reverse_enabled(self) -> bool:
+        return bool(self.bidirectional and self.reverse_min_us)
+
+    @property
+    def reverse_max_us(self) -> float:
+        return self.stop_us - 20.0
 
 
 class HardwarePwm:
@@ -203,6 +223,14 @@ class HardwarePwm:
 
     def set_pulse(self, pulse_us: float) -> None:
         bounded = min(self.settings.maximum_run_us, max(self.settings.stop_us, pulse_us))
+        self._write("duty_cycle", self._duty_ns(bounded))
+        self.pulse_us = bounded
+
+    def set_reverse_pulse(self, pulse_us: float) -> None:
+        """Only path below neutral. Bounded to the configured reverse window."""
+        if not self.settings.reverse_enabled:
+            raise RuntimeError("Reverse is not enabled in [cnc_spindle].")
+        bounded = min(self.settings.reverse_max_us, max(self.settings.reverse_min_us, pulse_us))
         self._write("duty_cycle", self._duty_ns(bounded))
         self.pulse_us = bounded
 
@@ -288,6 +316,15 @@ class SpindleController:
         self.previous_chip_load_override_percent = 100.0
         self.restart_required = False
         self.direct_pwm_us: Optional[float] = None
+        # Reverse bench mode: active pulse, end time, a request waiting for the shaft to
+        # coast to rest, and which direction the shaft may still be coasting in.
+        self.reverse_pwm_us: Optional[float] = None
+        self.reverse_until: Optional[float] = None
+        self.reverse_pending: Optional[tuple] = None
+        self.coasting_from: Optional[str] = None
+        # Telemetry spike filter (AM32 sends occasional junk RPM frames at start-up).
+        self.rejected_frames = 0
+        self.spike_candidates: list = []
         self.warning: Optional[str] = None
         self.pause_reason: Optional[str] = None
         self.pause_sent = False
@@ -370,7 +407,12 @@ class SpindleController:
         if not preserve_resume:
             self.spindle_override_percent = 100.0
             self.chip_load_override_percent = 100.0
+        if self.reverse_pwm_us is not None:
+            self.coasting_from = "reverse"
         self.direct_pwm_us = None
+        self.reverse_pwm_us = None
+        self.reverse_until = None
+        self.reverse_pending = None
         self.arm_until = None
         self.reached_target = False
         self.stall_since = None
@@ -386,8 +428,34 @@ class SpindleController:
         # Only plausible frames refresh the safety watchdog.
         if not (-20 <= frame.temperature_c <= 200 and 0 <= frame.voltage_v <= 100 and frame.shaft_rpm >= 0):
             return
+        moment = time.monotonic() if now is None else now
+        if not self._plausible(frame, moment):
+            self.rejected_frames += 1
+            return
         self.latest = frame
-        self.last_frame_monotonic = time.monotonic() if now is None else now
+        self.last_frame_monotonic = moment
+
+    SPIKE_RPM_PER_S = 60000.0   # far faster than this motor can change speed
+    SPIKE_SLACK_RPM = 2000.0
+
+    def _plausible(self, frame: TelemetryFrame, moment: float) -> bool:
+        """Reject single junk RPM frames; accept a real change once it repeats."""
+        if frame.shaft_rpm > 1.8 * self.settings.maximum_rpm:
+            return False
+        if self.latest is None or self.last_frame_monotonic is None:
+            return True
+        dt = max(0.0, moment - self.last_frame_monotonic)
+        allowed = self.SPIKE_SLACK_RPM + self.SPIKE_RPM_PER_S * dt
+        if abs(frame.shaft_rpm - self.latest.shaft_rpm) <= allowed:
+            self.spike_candidates = []
+            return True
+        self.spike_candidates = (self.spike_candidates + [frame.shaft_rpm])[-3:]
+        if len(self.spike_candidates) == 3:
+            low, high = min(self.spike_candidates), max(self.spike_candidates)
+            if high - low <= max(1500.0, 0.15 * high):
+                self.spike_candidates = []
+                return True
+        return False
 
     def _monitor_running_conditions(self, now: float) -> Optional[str]:
         """Warn and request a machine pause without changing spindle output."""
@@ -432,6 +500,36 @@ class SpindleController:
         moment = time.monotonic() if now is None else now
         for frame in self.telemetry.read_available():
             self.accept_frame(frame, moment)
+        at_rest = (self.latest is not None and not self.telemetry_stale(moment)
+                   and self.latest.shaft_rpm == 0)
+        if self.coasting_from and at_rest and self.pwm.pulse_us == self.settings.stop_us:
+            self.coasting_from = None
+        if self.reverse_pending is not None:
+            if self.telemetry_stale(moment):
+                self.reverse_pending = None
+                self.state, self.message = "stopped", "Reverse cancelled: no spindle telemetry."
+            elif at_rest and self.coasting_from is None:
+                pulse, duration = self.reverse_pending
+                self.reverse_pending = None
+                self._apply_reverse(pulse, duration, moment)
+            else:
+                self.state = "coasting"
+                self.message = "Coasting to rest before reversing."
+                return None
+        if self.reverse_pwm_us is not None:
+            if moment >= (self.reverse_until or 0):
+                self.reverse_pwm_us = None
+                self.reverse_until = None
+                self.coasting_from = "reverse"
+                self.pwm.stop()
+                self.state = "stopped"
+                self.message = "Reverse finished; neutral sent, coasting to rest."
+                return None
+            pause_reason = self._monitor_running_conditions(moment)
+            self.state = "reverse"
+            self.message = (f"REVERSE at {self.reverse_pwm_us:.0f} µs; neutral in "
+                            f"{self.reverse_until - moment:.1f} s.")
+            return pause_reason
         if self.direct_pwm_us is not None:
             pause_reason = self._monitor_running_conditions(moment)
             self.state = "direct_pwm"
@@ -544,6 +642,8 @@ class SpindleController:
             )
         if not self.can_start():
             raise RuntimeError("No fresh spindle telemetry: check that the spindle battery is connected and the ESC is powered.")
+        if self.reverse_pwm_us is not None or self.reverse_pending is not None or self.coasting_from == "reverse":
+            raise RuntimeError("Spindle is reversing or still coasting from reverse; wait until it reads 0 RPM.")
         already_active = self.target_rpm > 0 or self.direct_pwm_us is not None or (self.latest and self.latest.shaft_rpm > 0)
         restoring = self.restart_required and abs(target_rpm - self.resume_programmed_rpm) < 0.5
         if restoring:
@@ -612,6 +712,8 @@ class SpindleController:
             )
         if not self.can_start():
             raise RuntimeError("Fresh, safe spindle telemetry is required before direct PWM.")
+        if self.reverse_pwm_us is not None or self.reverse_pending is not None or self.coasting_from == "reverse":
+            raise RuntimeError("Spindle is reversing or still coasting from reverse; wait until it reads 0 RPM.")
         self.target_rpm = 0.0
         self.programmed_rpm = 0.0
         self.direct_pwm_us = pulse_us
@@ -622,6 +724,44 @@ class SpindleController:
         self.pwm.set_pulse(pulse_us)
         self.state = "direct_pwm"
         self.message = f"Holding maintenance PWM {pulse_us:.0f} µs."
+
+    def request_reverse(self, pulse_us: float, duration_s: float) -> None:
+        """Deliberate reverse (bench only). Never crosses neutral while turning:
+        if the shaft is moving, neutral is sent and reverse starts once it reads 0 RPM."""
+        if not self.settings.reverse_enabled:
+            raise RuntimeError("Reverse is not enabled in [cnc_spindle] (reverse_min_us).")
+        if self.spindle_mode != "cnc":
+            raise RuntimeError("Reverse needs the CNC spindle mode.")
+        low, high = self.settings.reverse_min_us, self.settings.reverse_max_us
+        if not math.isfinite(pulse_us) or not low <= pulse_us <= high:
+            raise ValueError(f"Reverse pulse_us must be {low:.0f}-{high:.0f} (lower = faster reverse).")
+        if not math.isfinite(duration_s) or not 0.2 <= duration_s <= self.settings.reverse_max_s:
+            raise ValueError(f"duration_s must be 0.2-{self.settings.reverse_max_s:.0f} s.")
+        if not self.can_start():
+            raise RuntimeError("Fresh, safe spindle telemetry is required before reverse.")
+        if self.reverse_pwm_us is not None:
+            # Already reversing: adjust the speed and duration in place.
+            self._apply_reverse(pulse_us, duration_s, time.monotonic())
+            return
+        moving = self.latest.shaft_rpm > 0 or self.pwm.pulse_us != self.settings.stop_us
+        if self.target_rpm > 0 or self.direct_pwm_us is not None or moving:
+            self.force_stop("Neutral sent; reverse will start once the spindle coasts to rest.")
+            self.coasting_from = "forward"
+            self.reverse_pending = (pulse_us, duration_s)
+            self.state = "coasting"
+            return
+        self._apply_reverse(pulse_us, duration_s, time.monotonic())
+
+    def _apply_reverse(self, pulse_us: float, duration_s: float, moment: float) -> None:
+        self.fault = None
+        self.warning = None
+        self.pause_reason = None
+        self.pause_sent = False
+        self.pwm.set_reverse_pulse(pulse_us)
+        self.reverse_pwm_us = self.pwm.pulse_us
+        self.reverse_until = moment + duration_s
+        self.state = "reverse"
+        self.message = f"REVERSE at {self.reverse_pwm_us:.0f} µs for {duration_s:.1f} s."
 
     def status(self) -> dict:
         frame = self.latest
@@ -682,7 +822,8 @@ class SpindleController:
             "pwm_frequency_hz": self.settings.frequency_hz,
             "pwm_period_ns": self.settings.kernel_period_ns,
             "pwm_duty_ns": self.pwm._duty_ns(self.pwm.pulse_us),
-            "control_mode": "direct_pwm" if self.direct_pwm_us is not None else "closed_loop_rpm",
+            "control_mode": ("reverse" if self.reverse_pwm_us is not None else "direct_pwm"
+                             if self.direct_pwm_us is not None else "closed_loop_rpm"),
             "spindle_mode": self.spindle_mode,
             "can_start": self.can_start(),
             "can_stop": self.ready,
@@ -693,6 +834,14 @@ class SpindleController:
             "startup_pulse_us": self.settings.startup_us,
             "stop_pulse_us": self.settings.stop_us,
             "esc_bidirectional": bool(getattr(self.settings, "bidirectional", False)),
+            "reverse_enabled": bool(getattr(self.settings, "reverse_enabled", False)),
+            "reverse_min_pulse_us": getattr(self.settings, "reverse_min_us", 0.0) or None,
+            "reverse_active": self.reverse_pwm_us is not None,
+            "reverse_pending": self.reverse_pending is not None,
+            "reverse_remaining_s": (max(0.0, self.reverse_until - time.monotonic())
+                                    if self.reverse_until is not None else None),
+            "coasting_from": self.coasting_from,
+            "rejected_telemetry_frames": self.rejected_frames,
             "rpm_deadband": self.settings.rpm_tolerance,
             "telemetry_pause_s": self.settings.telemetry_pause_s,
         }
@@ -739,6 +888,7 @@ class CNCSpindle:
             ("override", RequestType.POST),
             ("pause_spindle", RequestType.POST),
             ("pulse", RequestType.POST),
+            ("reverse", RequestType.POST),
             ("stop", RequestType.POST),
         )
         for name, method in endpoints:
@@ -824,7 +974,8 @@ class CNCSpindle:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                if self.controller.target_rpm > 0 or self.controller.direct_pwm_us is not None:
+                if (self.controller.target_rpm > 0 or self.controller.direct_pwm_us is not None
+                        or self.controller.reverse_pwm_us is not None):
                     self.controller.state = "warning"
                     self.controller.fault = "runtime_error"
                     self.controller.warning = f"Spindle controller error: {error}. Output maintained; operator action required."
@@ -873,7 +1024,8 @@ class CNCSpindle:
         # is interrupted.  Never preserve a restart target after a terminal job
         # state: cancelled/error/complete means output must be the stop pulse.
         terminal = self.klippy_context["job_state"] in ("cancelled", "error", "complete")
-        if terminal and (self.controller.target_rpm > 0 or self.controller.direct_pwm_us is not None):
+        if terminal and (self.controller.target_rpm > 0 or self.controller.direct_pwm_us is not None
+                         or self.controller.reverse_pwm_us is not None):
             async with self.lock:
                 self.controller.force_stop(
                     f"Spindle stopped because job state is {self.klippy_context['job_state']}.")
@@ -1005,6 +1157,25 @@ class CNCSpindle:
                 raise self.server.error(str(error), 400) from error
             except RuntimeError as error:
                 raise self.server.error(str(error), 409) from error
+            return self.controller.status()
+
+    REVERSE_CONFIRM = "REVERSE_SPINDLE_NO_TOOL_LOADED"
+
+    async def _reverse(self, request) -> dict:
+        """Bench reverse. Deliberately not wired to the Pendant or G-code."""
+        async with self.lock:
+            if request.get_str("confirm", "") != self.REVERSE_CONFIRM:
+                raise self.server.error(f"confirm={self.REVERSE_CONFIRM} is required", 400)
+            if self.klippy_context.get("job_state") in ("printing", "paused"):
+                raise self.server.error("Reverse is refused while a job is running or paused.", 409)
+            try:
+                self.controller.request_reverse(float(request.get_str("pulse_us")),
+                                                float(request.get_str("duration_s", "3")))
+            except ValueError as error:
+                raise self.server.error(str(error), 400) from error
+            except RuntimeError as error:
+                raise self.server.error(str(error), 409) from error
+            self._publish_wait_status()
             return self.controller.status()
 
     async def _stop(self, request) -> dict:
