@@ -102,6 +102,13 @@ class Settings:
     telemetry_log_interval_s: float = 0.2
     feed_update_interval_s: float = 0.5
     minimum_feed_percent: float = 10.0
+    # AM32 "3D mode": stop_us is the ESC neutral (about 1500). The PWM clamp never goes
+    # below stop_us, so the Pi can never command reverse.
+    bidirectional: bool = False
+
+    @property
+    def forward_span_us(self) -> float:
+        return self.maximum_run_us - self.stop_us
 
     @classmethod
     def from_config(cls, config) -> "Settings":
@@ -130,6 +137,7 @@ class Settings:
             telemetry_log_interval_s=float(config.get("telemetry_log_interval_s", "0.2")),
             feed_update_interval_s=float(config.get("feed_update_interval_s", "0.5")),
             minimum_feed_percent=float(config.get("minimum_feed_percent", "10")),
+            bidirectional=str(config.get("bidirectional", "false")).strip().lower() in ("1", "true", "yes", "on"),
         )
         settings.validate()
         return settings
@@ -151,6 +159,13 @@ class Settings:
             raise ValueError("Logging and feed update intervals must be positive")
         if not 0 < self.minimum_feed_percent <= 100:
             raise ValueError("minimum_feed_percent must be within 0-100")
+        if self.bidirectional:
+            if not 1400 <= self.stop_us <= 1600:
+                raise ValueError("bidirectional ESC: stop_us must be the ESC neutral (1400-1600 us)")
+            if self.minimum_run_us < self.stop_us + 10:
+                raise ValueError("bidirectional ESC: minimum_run_us must clear neutral by at least 10 us")
+        elif self.stop_us > 1100:
+            raise ValueError("stop_us above 1100 us needs bidirectional = true (AM32 3D mode)")
 
 
 class HardwarePwm:
@@ -288,7 +303,7 @@ class SpindleController:
         self.stall_since: Optional[float] = None
 
     SAG_SETTLE_S = 2.0      # locked and unloaded this long before taking the baseline
-    SAG_RISE_US = 30.0      # this much more throttle for the same RPM...
+    SAG_RISE_FRACTION = 0.03  # this much more throttle (3% of the forward span) for the same RPM...
     SAG_PERSIST_S = 5.0     # ...for this long means the battery is sagging
 
     def _watch_battery_sag(self, moment: float) -> None:
@@ -308,7 +323,7 @@ class SpindleController:
                 self.sag_baseline_us = self.pwm.pulse_us
             return
         rise = self.pwm.pulse_us - self.sag_baseline_us
-        if rise >= self.SAG_RISE_US:
+        if rise >= self.SAG_RISE_FRACTION * (self.settings.maximum_run_us - self.settings.stop_us):
             self.sag_high_since = self.sag_high_since or moment
             if moment - self.sag_high_since >= self.SAG_PERSIST_S:
                 self.sag_warning = (
@@ -676,6 +691,8 @@ class SpindleController:
             "minimum_calibration_pulse_us": self.settings.minimum_run_us,
             "maximum_pulse_us": self.settings.maximum_run_us,
             "startup_pulse_us": self.settings.startup_us,
+            "stop_pulse_us": self.settings.stop_us,
+            "esc_bidirectional": bool(getattr(self.settings, "bidirectional", False)),
             "rpm_deadband": self.settings.rpm_tolerance,
             "telemetry_pause_s": self.settings.telemetry_pause_s,
         }
@@ -1048,7 +1065,7 @@ class CNCSpindle:
                 self._publish_wait_status()
 
     async def _remote_stop(self) -> None:
-        """Apply the normal 1000 µs stop command from Klipper M5."""
+        """Apply the stop pulse (ESC zero throttle) from Klipper M5."""
         async with self.lock:
             self.controller.force_stop("Spindle stopped by G-code M5.")
             self._publish_wait_status()
