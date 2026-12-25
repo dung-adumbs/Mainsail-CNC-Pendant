@@ -14,9 +14,9 @@ spec = importlib.util.spec_from_file_location("moonraker.components.cnc_spindle_
 module = importlib.util.module_from_spec(spec); sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
-THREE_D = {"stop_us": "1500", "minimum_run_us": "1520", "startup_us": "1633",
-           "maximum_run_us": "2225", "bidirectional": "true", "pulse_scale": "1.0",
-           "reverse_min_us": "785", "reverse_max_s": "10"}
+THREE_D = {"stop_us": "1500", "minimum_run_us": "1512", "startup_us": "1633",
+           "maximum_run_us": "2190", "bidirectional": "true", "pulse_scale": "1.0",
+           "reverse_min_us": "830", "reverse_near_us": "1488", "reverse_max_s": "10"}
 
 
 class Config:
@@ -57,7 +57,7 @@ class Esc3dTest(unittest.TestCase):
             self.pwm.set_pulse(request)
             self.assertEqual(self.pwm.pulse_us, 1500, request)
         self.pwm.set_pulse(3000)
-        self.assertEqual(self.pwm.pulse_us, 2225)
+        self.assertEqual(self.pwm.pulse_us, 2190)
 
     def test_start_and_stop(self):
         ctl = self.controller()
@@ -72,16 +72,18 @@ class Esc3dTest(unittest.TestCase):
         ctl = self.controller()
         with self.assertRaises(ValueError): ctl.hold_direct_pwm(1200)
         with self.assertRaises(ValueError): ctl.hold_direct_pwm(1510)
-        with self.assertRaises(ValueError): ctl.hold_direct_pwm(2230)
+        ctl.hold_direct_pwm(1512)
+        ctl.force_stop("x")
+        with self.assertRaises(ValueError): ctl.hold_direct_pwm(2195)
         ctl.hold_direct_pwm(1700)
         self.assertEqual(self.pwm.pulse_us, 1700)
 
     def test_status_reports_neutral(self):
         status = self.controller().status()
         self.assertEqual(status["stop_pulse_us"], 1500)
-        self.assertEqual(status["maximum_pulse_us"], 2225)
+        self.assertEqual(status["maximum_pulse_us"], 2190)
         self.assertTrue(status["reverse_enabled"])
-        self.assertEqual(status["reverse_min_pulse_us"], 785)
+        self.assertEqual(status["reverse_min_pulse_us"], 830)
         self.assertTrue(status["esc_bidirectional"])
 
     def test_validation(self):
@@ -149,11 +151,16 @@ class ReverseTest(Esc3dTest):
 
     def test_reverse_limits(self):
         ctl = self.controller()
-        with self.assertRaises(ValueError): ctl.request_reverse(780, 2)
+        with self.assertRaises(ValueError): ctl.request_reverse(820, 2)
         with self.assertRaises(ValueError): ctl.request_reverse(1490, 2)
         with self.assertRaises(ValueError): ctl.request_reverse(1100, 11)
         self.pwm.set_reverse_pulse(100)
-        self.assertEqual(self.pwm.pulse_us, 785)
+        self.assertEqual(self.pwm.pulse_us, 830)
+        self.pwm.set_reverse_pulse(1499)
+        self.assertEqual(self.pwm.pulse_us, 1488)
+        self.pwm.stop()
+        ctl.request_reverse(1488, 1)
+        self.assertEqual(self.pwm.pulse_us, 1488)
 
     def test_reverse_disabled_without_setting(self):
         settings = module.Settings.from_config(Config(dict(THREE_D, reverse_min_us="0")))
@@ -174,10 +181,61 @@ class SpikeFilterTest(Esc3dTest):
 
     def test_accepts_real_change_once_repeated(self):
         ctl = self.controller(); t = module.time.monotonic()
+        self.pwm.set_pulse(2000)
         ctl.accept_frame(module.TelemetryFrame(35, 24, 0, 0, 0, 15000), t)
         for k in range(3):   # battery pulled under load: real drop to 4000 repeats
             ctl.accept_frame(module.TelemetryFrame(35, 24, 0, 0, 0, 4000), t + 0.01 * (k + 1))
         self.assertEqual(ctl.latest.shaft_rpm, 4000)
+
+
+    def test_repeated_junk_above_throttle_is_rejected(self):
+        ctl = self.controller(); t = module.time.monotonic()
+        self.pwm.set_pulse(1600)
+        t += 1.0
+        ctl.accept_frame(module.TelemetryFrame(35, 24, 0, 0, 0, 3800), t)
+        for k, junk in enumerate((20600, 24800, 24850, 24800)):
+            ctl.accept_frame(module.TelemetryFrame(35, 24, 0, 0, 0, junk), t + 0.03 * (k + 1))
+        self.assertEqual(ctl.latest.shaft_rpm, 3800)
+
+    def test_coast_down_after_stop_is_accepted(self):
+        ctl = self.controller(); t = module.time.monotonic()
+        self.pwm.set_pulse(2190)
+        ctl.accept_frame(module.TelemetryFrame(35, 24, 0, 0, 0, 23500), t)
+        self.pwm.stop()
+        rpm = 23500
+        for k in range(1, 60):
+            rpm = max(0, rpm - 300)
+            ctl.accept_frame(module.TelemetryFrame(35, 24, 0, 0, 0, rpm), t + 0.05 * k)
+        self.assertEqual(ctl.latest.shaft_rpm, 5800)
+
+
+class StartWatchdogTest(Esc3dTest):
+    def test_retries_then_faults_without_climbing(self):
+        ctl = self.controller(); t = module.time.monotonic()
+        ctl.start_rpm(10000)
+        ctl.spinup_since = t
+        highest = 0
+        moment = t
+        for _ in range(300):                     # 15 s of a motor that never turns
+            moment += 0.05
+            ctl.last_frame_monotonic = moment
+            reason = ctl.tick(moment)
+            highest = max(highest, self.pwm.pulse_us)
+            if ctl.fault: break
+        self.assertEqual(ctl.fault, "start_failed")
+        self.assertEqual(self.pwm.pulse_us, 1500)
+        self.assertEqual(reason, "Spindle did not start")
+        self.assertLess(highest, 1633 + 200)     # never ran away towards full throttle
+
+    def test_turning_clears_watchdog(self):
+        ctl = self.controller(); t = module.time.monotonic()
+        ctl.start_rpm(10000); ctl.spinup_since = t
+        ctl.accept_frame(module.TelemetryFrame(35, 24, 0, 0, 0, 2000), t + 0.5)
+        ctl.tick(t + 0.5)
+        self.assertIsNone(ctl.spinup_since)
+        ctl.last_frame_monotonic = t + 3.0
+        ctl.tick(t + 3.0)
+        self.assertIsNone(ctl.fault)
 
 
 if __name__ == "__main__":

@@ -108,6 +108,7 @@ class Settings:
     # Reverse is a separate, deliberate bench action (never G-code). 0 = disabled.
     reverse_min_us: float = 0.0
     reverse_max_s: float = 10.0
+    reverse_near_us: float = 0.0   # reverse pulse closest to neutral; 0 = stop_us - 20
 
     @property
     def forward_span_us(self) -> float:
@@ -143,6 +144,7 @@ class Settings:
             bidirectional=str(config.get("bidirectional", "false")).strip().lower() in ("1", "true", "yes", "on"),
             reverse_min_us=float(config.get("reverse_min_us", "0")),
             reverse_max_s=float(config.get("reverse_max_s", "10")),
+            reverse_near_us=float(config.get("reverse_near_us", "0")),
         )
         settings.validate()
         return settings
@@ -178,6 +180,8 @@ class Settings:
                 raise ValueError("reverse_min_us must be 700 us to 40 us below stop_us")
             if not 0 < self.reverse_max_s <= 60:
                 raise ValueError("reverse_max_s must be within 0-60 s")
+            if self.reverse_near_us and not self.reverse_min_us < self.reverse_near_us <= self.stop_us - 10:
+                raise ValueError("reverse_near_us must be above reverse_min_us and at least 10 us below stop_us")
 
     @property
     def reverse_enabled(self) -> bool:
@@ -185,7 +189,7 @@ class Settings:
 
     @property
     def reverse_max_us(self) -> float:
-        return self.stop_us - 20.0
+        return self.reverse_near_us or (self.stop_us - 20.0)
 
 
 class HardwarePwm:
@@ -325,6 +329,9 @@ class SpindleController:
         # Telemetry spike filter (AM32 sends occasional junk RPM frames at start-up).
         self.rejected_frames = 0
         self.spike_candidates: list = []
+        # Start watchdog: never climb towards full throttle against a motor that is not turning.
+        self.spinup_since: Optional[float] = None
+        self.start_attempts = 0
         self.warning: Optional[str] = None
         self.pause_reason: Optional[str] = None
         self.pause_sent = False
@@ -338,6 +345,9 @@ class SpindleController:
         self.arm_until: Optional[float] = None
         self.reached_target = False
         self.stall_since: Optional[float] = None
+
+    START_TIMEOUT_S = 2.0   # no rotation this long after the start pulse: back to neutral
+    START_RETRIES = 2
 
     SAG_SETTLE_S = 2.0      # locked and unloaded this long before taking the baseline
     SAG_RISE_FRACTION = 0.03  # this much more throttle (3% of the forward span) for the same RPM...
@@ -413,6 +423,7 @@ class SpindleController:
         self.reverse_pwm_us = None
         self.reverse_until = None
         self.reverse_pending = None
+        self.spinup_since = None
         self.arm_until = None
         self.reached_target = False
         self.stall_since = None
@@ -438,14 +449,28 @@ class SpindleController:
     SPIKE_RPM_PER_S = 60000.0   # far faster than this motor can change speed
     SPIKE_SLACK_RPM = 2000.0
 
+    CEILING_RPM_PER_US = 45.0    # measured about 32-35 RPM/us unloaded
+    CEILING_SLACK_RPM = 3000.0
+
+    def _throttle_ceiling_rpm(self) -> float:
+        offset = abs(getattr(self.pwm, "pulse_us", self.settings.stop_us) - self.settings.stop_us)
+        return self.CEILING_SLACK_RPM + self.CEILING_RPM_PER_US * offset
+
     def _plausible(self, frame: TelemetryFrame, moment: float) -> bool:
         """Reject single junk RPM frames; accept a real change once it repeats."""
         if frame.shaft_rpm > 1.8 * self.settings.maximum_rpm:
             return False
+        dt = (max(0.0, moment - self.last_frame_monotonic)
+              if self.last_frame_monotonic is not None else 1.0)
+        allowed = self.SPIKE_SLACK_RPM + self.SPIKE_RPM_PER_S * dt
+        # A shaft never turns much faster than the throttle allows; it may still be coasting
+        # down from a higher, already accepted speed.
+        previous = self.latest.shaft_rpm if self.latest is not None else 0.0
+        ceiling = max(self._throttle_ceiling_rpm(), previous + allowed)
+        if frame.shaft_rpm > ceiling:
+            return False
         if self.latest is None or self.last_frame_monotonic is None:
             return True
-        dt = max(0.0, moment - self.last_frame_monotonic)
-        allowed = self.SPIKE_SLACK_RPM + self.SPIKE_RPM_PER_S * dt
         if abs(frame.shaft_rpm - self.latest.shaft_rpm) <= allowed:
             self.spike_candidates = []
             return True
@@ -553,12 +578,32 @@ class SpindleController:
                 return pause_reason
             self.arm_until = None
             self.pwm.set_pulse(self.settings.startup_us)
+            self.spinup_since = moment
             self.message = "ESC re-armed; starting and acquiring target RPM."
         if self.telemetry_stale(moment) or self.latest is None:
             # Hold the last known-safe output. Never stop a cutter because feedback disappeared.
             self.state = "warning"
             self.message = "RPM feedback unavailable; maintaining current PWM."
             return pause_reason
+        if self.latest.shaft_rpm > 0:
+            self.spinup_since = None
+            self.start_attempts = 0
+        elif self.spinup_since is not None and moment - self.spinup_since >= self.START_TIMEOUT_S:
+            self.start_attempts += 1
+            if self.start_attempts <= self.START_RETRIES:
+                self.pwm.stop()
+                self.spinup_since = None
+                self.arm_until = moment + ARM_HOLD_S
+                self.state = "acquiring"
+                self.message = (f"Spindle did not turn; neutral sent, retrying start "
+                                f"({self.start_attempts}/{self.START_RETRIES}).")
+                return pause_reason
+            attempts = self.start_attempts
+            self.force_stop(f"Spindle did not start after {attempts} attempts; neutral sent.",
+                            fault="start_failed")
+            self.start_attempts = 0
+            self.pause_reason = "Spindle did not start"
+            return self.pause_reason
         error = self.target_rpm - self.latest.shaft_rpm
         self.pwm.set_pulse(self.pwm.pulse_us + feedback_step(error, self.latest.shaft_rpm, self.settings.rpm_tolerance))
         if abs(error) <= self.settings.rpm_tolerance:
@@ -694,6 +739,8 @@ class SpindleController:
             return
         self.arm_until = None
         self.pwm.set_pulse(self.settings.startup_us)
+        self.spinup_since = time.monotonic()
+        self.start_attempts = 0
         self.state = "acquiring"
         self.message = "Starting and acquiring target RPM."
 
