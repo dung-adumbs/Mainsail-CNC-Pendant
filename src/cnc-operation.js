@@ -30,7 +30,7 @@
   if(window.CncOperationMounted)return;window.CncOperationMounted=true;
   const $=s=>document.querySelector(s),el=ui.el;
   const unavailable={state:'unavailable',spindle_mode:'cnc',spindle_override_percent:100,chip_load_override_percent:100,rapid_override_percent:100,actual_rpm:null,target_rpm:null,programmed_rpm:null,temperature:null,temperature_limit:75,telemetry_age:null,warning:null,can_start:false,can_stop:false,job_state:'unknown'};
-  let status={...unavailable},dialog=null,polling=false,activeControl=null;
+  let status={...unavailable},dialog=null,polling=false,activeControl=null,battery=null;
   window.CncSpindleStatus=()=>status;
   const fmt=(n,d=0)=>finite(n)?n.toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d}):'—';
   function fusion(){
@@ -103,7 +103,17 @@
    const manualButton=dialog.querySelector('[data-operation-manual]');if(manualButton){manualButton.hidden=['printing','paused'].includes(status.job_state);manualButton.textContent=positive(status.target_rpm)||positive(status.actual_rpm)?'Set RPM':'Start spindle';}
    const pause=dialog.querySelector('[data-operation-pause]'),stop=dialog.querySelector('[data-operation-stop]');if(pause)pause.disabled=!['printing','paused'].includes(status.job_state);if(stop)stop.disabled=!status.can_stop||status.job_state==='printing';
   }
-  async function poll(){if(polling)return;polling=true;try{status=await ui.api('/machine/cnc_spindle/status');}catch(_){status={...unavailable};}finally{polling=false;paint();}}
+  async function poll(){if(polling)return;polling=true;try{status=await ui.api('/machine/cnc_spindle/status');}catch(_){status={...unavailable};}
+   try{battery=(await ui.api('/printer/objects/query?cnc_battery_reminder'))?.status?.cnc_battery_reminder||null;}catch(_){battery=null;}
+   finally{polling=false;paint();paintBattery();}}
+  function paintBattery(){
+   let bar=$('#cnc-battery-reminder');
+   if(!battery?.active){if(bar)bar.hidden=true;return;}
+   if(!bar){bar=el('div',undefined,'cnc-battery-reminder');bar.id='cnc-battery-reminder';bar.setAttribute('role','alert');const msg=el('span');msg.dataset.batteryText='true';const snooze=el('button','Snooze 15 min');snooze.type='button';
+    snooze.addEventListener('click',async()=>{snooze.disabled=true;try{await ui.api('/printer/gcode/script','POST',{script:'CNC_BATTERY_SNOOZE'});battery={...battery,active:false};paintBattery();}catch(error){msg.textContent=error.message;}finally{snooze.disabled=false;}});
+    bar.append(msg,snooze);document.body.prepend(bar);}
+   bar.hidden=false;bar.querySelector('[data-battery-text]').textContent='Spindle battery still connected — idle '+Math.round((battery.idle_seconds||0)/60)+' min. Unplug it, or snooze.'+(battery.signal_off_requested?' (ESC beeping: signal off)':'');
+  }
   setInterval(poll,1000);new MutationObserver(mount).observe(document.documentElement,{childList:true,subtree:true});poll();
  }
  boot();

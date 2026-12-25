@@ -241,6 +241,21 @@ class HardwarePwm:
     def stop(self) -> None:
         self.set_pulse(self.settings.stop_us)
 
+    signal_off = False
+
+    def disable_signal(self) -> None:
+        """No pulses at all: the ESC stops the motor and beeps (battery reminder)."""
+        self.set_pulse(self.settings.stop_us)
+        self._write("enable", 0)
+        self.signal_off = True
+
+    def enable_signal(self) -> None:
+        """Pulses back on at neutral; the ESC needs a moment to re-arm."""
+        self._write("duty_cycle", self._duty_ns(self.settings.stop_us))
+        self._write("enable", 1)
+        self.pulse_us = self.settings.stop_us
+        self.signal_off = False
+
 
 class SerialTelemetry:
     def __init__(self, path: str, pole_pairs: float) -> None:
@@ -722,6 +737,11 @@ class SpindleController:
             self.sag_locked_since = None
             self.sag_high_since = None
             self.sag_warning = None
+        if getattr(self.pwm, "signal_off", False):
+            self._restore_signal_for_start()
+            self.state = "acquiring"
+            self.message = "Spindle signal restored; ESC re-arming at neutral before spin-up."
+            return
         spinning = self.latest is not None and self.latest.shaft_rpm > 0 and not self.telemetry_stale()
         if spinning and self.pwm.pulse_us > self.settings.stop_us:
             # Shaft already turning (e.g. RPM change): inherit the throttle, no drop.
@@ -761,6 +781,9 @@ class SpindleController:
             raise RuntimeError("Fresh, safe spindle telemetry is required before direct PWM.")
         if self.reverse_pwm_us is not None or self.reverse_pending is not None or self.coasting_from == "reverse":
             raise RuntimeError("Spindle is reversing or still coasting from reverse; wait until it reads 0 RPM.")
+        if getattr(self.pwm, "signal_off", False):
+            self.pwm.enable_signal()
+            raise RuntimeError("Spindle signal was off (battery reminder); restored at neutral. Wait 2 s, then retry.")
         self.target_rpm = 0.0
         self.programmed_rpm = 0.0
         self.direct_pwm_us = pulse_us
@@ -771,6 +794,33 @@ class SpindleController:
         self.pwm.set_pulse(pulse_us)
         self.state = "direct_pwm"
         self.message = f"Holding maintenance PWM {pulse_us:.0f} µs."
+
+    SIGNAL_REARM_S = 2.0
+
+    def spindle_idle(self) -> bool:
+        return (self.target_rpm <= 0 and self.direct_pwm_us is None and self.reverse_pwm_us is None
+                and self.reverse_pending is None and self.pwm.pulse_us == self.settings.stop_us
+                and (self.latest is None or self.latest.shaft_rpm == 0))
+
+    def set_signal(self, on: bool) -> bool:
+        """Battery reminder: switch the ESC signal off (beeps) only while idle; on at neutral."""
+        if not on:
+            if not self.spindle_idle() or getattr(self.pwm, "signal_off", False):
+                return False
+            self.pwm.disable_signal()
+            self.message = "Spindle signal off (battery reminder): the ESC beeps until snoozed or unplugged."
+            return True
+        if getattr(self.pwm, "signal_off", False):
+            self.pwm.enable_signal()
+            self.message = "Spindle signal restored at neutral."
+            return True
+        return False
+
+    def _restore_signal_for_start(self) -> None:
+        if getattr(self.pwm, "signal_off", False):
+            self.pwm.enable_signal()
+            # Hold neutral so the ESC re-arms before any throttle.
+            self.arm_until = time.monotonic() + self.SIGNAL_REARM_S
 
     def request_reverse(self, pulse_us: float, duration_s: float) -> None:
         """Deliberate reverse (bench only). Never crosses neutral while turning:
@@ -786,6 +836,9 @@ class SpindleController:
             raise ValueError(f"duration_s must be 0.2-{self.settings.reverse_max_s:.0f} s.")
         if not self.can_start():
             raise RuntimeError("Fresh, safe spindle telemetry is required before reverse.")
+        if getattr(self.pwm, "signal_off", False):
+            self.pwm.enable_signal()
+            raise RuntimeError("Spindle signal was off (battery reminder); restored at neutral. Wait 2 s, then retry.")
         if self.reverse_pwm_us is not None:
             # Already reversing: adjust the speed and duration in place.
             self._apply_reverse(pulse_us, duration_s, time.monotonic())
@@ -888,6 +941,7 @@ class SpindleController:
             "reverse_remaining_s": (max(0.0, self.reverse_until - time.monotonic())
                                     if self.reverse_until is not None else None),
             "coasting_from": self.coasting_from,
+            "signal_off": bool(getattr(self.pwm, "signal_off", False)),
             "rejected_telemetry_frames": self.rejected_frames,
             "rpm_deadband": self.settings.rpm_tolerance,
             "telemetry_pause_s": self.settings.telemetry_pause_s,
@@ -942,6 +996,7 @@ class CNCSpindle:
             self.server.register_endpoint(f"/machine/cnc_spindle/{name}", method, getattr(self, f"_{name}"))
         self.server.register_remote_method("cnc_spindle_start_rpm", self._remote_start_rpm)
         self.server.register_remote_method("cnc_spindle_stop", self._remote_stop)
+        self.server.register_remote_method("cnc_spindle_signal", self._remote_signal)
 
     async def component_init(self) -> None:
         try:
@@ -1163,6 +1218,7 @@ class CNCSpindle:
             "stale": result["stale"],
             "warning": result["warning"],
             "start_rejected": self.__dict__.get("start_rejected"),
+            "signal_off": result.get("signal_off", False),
         }
         self.wait_status_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.wait_status_path.with_suffix(self.wait_status_path.suffix + ".tmp")
@@ -1285,6 +1341,12 @@ class CNCSpindle:
                 self.controller.warning = f"G-code spindle start rejected: {error}"
                 self.controller.pause_reason = "G-code spindle start rejected"
                 self._publish_wait_status()
+
+    async def _remote_signal(self, on: bool = True) -> None:
+        """Klipper battery reminder: ESC signal off (beeps) while idle, back on at neutral."""
+        async with self.lock:
+            self.controller.set_signal(bool(on))
+            self._publish_wait_status()
 
     async def _remote_stop(self) -> None:
         """Apply the stop pulse (ESC zero throttle) from Klipper M5."""
